@@ -63,6 +63,8 @@ export const ErrorCodes = {
   RESPONSE_PROOF_INVALID: 'RESPONSE_PROOF_INVALID',
   NEEDS_AUTHORIZATION_INVALID: 'NEEDS_AUTHORIZATION_INVALID',
   CONSENT_FLOW_FAILED: 'CONSENT_FLOW_FAILED',
+  // S3 flow 1: a connection request, status read, token exchange or revocation Helix refused or never answered.
+  CONNECTION_FLOW_FAILED: 'CONNECTION_FLOW_FAILED',
 
   // B4 — Agent & User
   SERVICE_NOT_FOUND: 'SERVICE_NOT_FOUND',
