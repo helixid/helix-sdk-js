@@ -248,6 +248,24 @@ function missingSeams(seams: VerifierSeams, refusals: Refusals): void {
 }
 
 /**
+ * Who issued the identity credential behind an agent's card, and so keeps
+ * the list its `revocation` entry names: the top-level `controller` of the
+ * agent's DID document (its account's DID; one DID, or each of several), and
+ * the agent's own DID when the document names none or cannot be read.
+ */
+export async function cardListIssuers(agentDid: string, resolveDid: DidResolver | undefined): Promise<string[]> {
+  if (typeof resolveDid !== 'function') return [agentDid];
+  let controller: unknown;
+  try {
+    controller = (await resolveDid(agentDid))?.['controller'];
+  } catch {
+    return [agentDid];
+  }
+  const named = (Array.isArray(controller) ? controller : [controller]).filter((did): did is string => typeof did === 'string' && did.startsWith('did:'));
+  return named.length > 0 ? [...new Set(named)] : [agentDid];
+}
+
+/**
  * Verifies `input` with `seams` under `options`. Never throws for a bad
  * input: every refusal is a reason code in the result. Throws only for a
  * seam that is not a function where one is given, which is a programming
@@ -405,8 +423,10 @@ export async function verify(input: VerifierInput, seams: VerifierSeams, options
     }
   }
   // The card's own revocation entry (SPEC-ENTITY-CARD §10.3; Cleanup, Harish's pick A): a revoked
-  // agent is refused. The list's keeper is the card's DID unless the configuration binds the URL
-  // (statusListIssuers) to another issuer, as a Helix card's list is bound to Helix.
+  // agent is refused. The entry is the agent's identity credential's, which its account issues
+  // (Harish, 2026-11-28): the list is kept by the controller the agent's DID document names, and
+  // by the agent's own DID when the document names none. A configured binding (statusListIssuers)
+  // still decides first.
   let cardFresh = true;
   if (card?.revocation !== undefined) {
     const checker = revocationSeam(seams, options);
@@ -415,16 +435,20 @@ export async function verify(input: VerifierInput, seams: VerifierSeams, options
       return refused(refusals, chainSummary, proved);
     }
     const entry = { type: 'BitstringStatusListEntry', statusPurpose: 'revocation', ...card.revocation } as RevocationSubject['credentialStatus'];
-    let verdict: RevocationVerdict;
-    try {
-      verdict = await checker({ issuer: card.id, credentialStatus: entry }, {
-        now,
-        scopes: requestScopes(options, leafAllowedAction),
-        reads,
-        ...(options.liveStatus === true ? { live: true } : {}),
-      });
-    } catch (error) {
-      verdict = { revoked: true, fresh: false, code: ReasonCodes.STATUS_UNAVAILABLE, message: `the revocation check failed: ${(error as Error).message}` };
+    let verdict: RevocationVerdict = { revoked: true, fresh: false, code: ReasonCodes.STATUS_UNAVAILABLE, message: 'the revocation check did not run' };
+    // One controller is the rule; a document naming several is read for each until one of them signed the list.
+    for (const issuer of await cardListIssuers(agentDid, seams.resolveDid)) {
+      try {
+        verdict = await checker({ issuer, credentialStatus: entry }, {
+          now,
+          scopes: requestScopes(options, leafAllowedAction),
+          reads,
+          ...(options.liveStatus === true ? { live: true } : {}),
+        });
+      } catch (error) {
+        verdict = { revoked: true, fresh: false, code: ReasonCodes.STATUS_UNAVAILABLE, message: `the revocation check failed: ${(error as Error).message}` };
+      }
+      if (!verdict.revoked || verdict.code !== ReasonCodes.STATUS_LIST_MISMATCH) break;
     }
     if (verdict.revoked) {
       refusals.add(verdict.code ?? ReasonCodes.STATUS_REVOKED, `the card's revocation entry: ${verdict.message ?? 'revoked'}`);
