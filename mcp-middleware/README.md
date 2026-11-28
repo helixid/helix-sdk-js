@@ -9,8 +9,6 @@ const verifier = createLocalVerifier({
   serviceDid: 'did:web:mcp.example.com', // the proof audience and the chain's resource
   trustedIssuers: '*',                    // attestation issuers; a list trusts those DIDs only
   maxChainLength: 10,                     // a carried chain is bounded before any entry is parsed
-  // A HelixID-hosted agent's card names its revocation entry on the Helix issuer's list: bind that exact URL (§10.3).
-  statusListIssuers: { 'did:web:api.helixid.dev': ['https://api.helixid.dev/v1/status-list/helix-status-list-1'] },
   nonceStore: new RedisNonceStore({ client: ioredis }), // shared by every instance; default in memory
   // fetch: safeFetch,                    // DID documents, status lists and cards; default global fetch, https only
   // reportVerification: (report) => trail.record(...), // story A-1's hook; default logs once "unrecorded"
@@ -28,13 +26,13 @@ For an MCP server over Streamable HTTP (stateless, JSON responses), the whole HT
 ```ts
 import { helixMcpGate } from '@helixid/mcp-middleware';
 
-app.use(helixMcpGate({ resource: 'https://orders.example/mcp', verifier, toolScopes, audit, kyaos }));
+app.use(helixMcpGate({ resource: 'https://orders.example/mcp', verifier, toolScopes, kyaos }));
 // node:http: createServer((req, res) => gate(req, res, () => handleMcp(req, res)))
 ```
 
 The options are the guard's (`MCPMiddlewareOptions`: `verifier`, `toolScopes`, `openMethods`, `resourceScopes`, `promptScopes`, `oauth`, `auditSink`, `needsAuthorization`, ...) plus:
 - `resource`, `authorizationServers`, `resourceName`, `scopesSupported` for the RFC 9728 metadata;
-- `audit`, an `McpAuditTrail` whose `toolAuditSink()` becomes the `auditSink` unless you give one;
+- `audit`: leave it out and the gate sends audit by itself with `HELIX_API_KEY` (see [Audit](#audit-the-gate-sends-it-by-itself)); settings, a trail of your own, or `false`;
 - `kyaos`, the L2-A runtime;
 - `env`, `maxBodyBytes`, `trustProxy`, `onServerError`.
 
@@ -97,7 +95,7 @@ Credentials: a KYA-OS request proof in `_meta` (above), or `Authorization: Beare
 
 ```ts
 import {
-  helixidMCPMiddleware, createHelixAuditSink, buildProtectedResourceMetadata,
+  helixidMCPMiddleware, buildProtectedResourceMetadata,
   protectedResourceMetadataUrl, toHttpErrorResponse,
 } from '@helixid/mcp-middleware';
 
@@ -118,8 +116,6 @@ const requireHelix = helixidMCPMiddleware({
   // ],
   // or a callback for credentials no standard describes (your own API keys as bearers):
   // validateOAuthToken: async (token) => ({ sub, scopes }),
-  auditSink: createHelixAuditSink({ baseUrl: process.env.HELIX_API_URL!, apiKey: process.env.HELIX_API_KEY! }),
-  onAuditError: (e) => console.error(e),
 });
 
 // Serve this JSON at protectedResourceMetadataUrl(resource) (RFC 9728):
@@ -146,32 +142,35 @@ Introspection needs this server's own client credentials at the authorization se
 
 OAuth: a JWT is routed to its issuer by the (unverified) `iss` claim and verified there, so an issuer not in the list is refused with no network call; a token that is not a JWT is opaque and names no issuer, so it goes to the one issuer configured for introspection. Only one issuer may be (construction throws otherwise): with two, every opaque token would have to be shown to both. An issuer with both `jwksUri` and `introspection` verifies JWTs by its keys alone unless `introspectJwts: true`, which also asks the issuer, so a revoked JWT is refused before it expires. `requireAccessTokenType: true` on an issuer refuses JWTs whose header `typ` is not `at+jwt` (RFC 9068). An authorization server that cannot be reached throws `AuthorizationServerUnavailableError`, which `toHttpErrorResponse` leaves unmapped: answer 5xx, never 401, because the caller's token was not shown to be bad. A 403 for a missing scope names it in the challenge (`scope="orders:admin"`, RFC 6750) so a client can request that scope and retry.
 
-Audit: every decision is passed to `auditSink` and awaited before the tool runs: allowed and refused, for an identified caller (KYA-OS agent or OAuth subject) and, anonymously, for one the guard could not identify (see above). A failing sink never blocks a call. OAuth callers have no agent DID, so set `serviceDid`.
+Audit: every decision is passed to `auditSink` and awaited before the tool runs: allowed and refused, for an identified caller (KYA-OS agent or OAuth subject) and, anonymously, for one the guard could not identify (see above). A failing sink never blocks a call: it is a console warning (or `onAuditError`'s to handle). OAuth callers have no agent DID, so set `serviceDid`. With `helixMcpGate` you set none of this: the gate sends audit by itself (next section).
 
-Since KYA-OS story A-1 the audit log holds typed producer events (AAP-1 Recorded). `createHelixAuditSink` keeps its call shape and now records each decision as typed events: a KYA-OS caller (story F-2) as `proof.verified` (verification code `KYAOS_PROOF_<level>`, with `_CACHED` when a status was not read live) then `authorization.approved` / `authorization.denied`, a request proof the local verifier refused as `proof.rejected` by its first reason code, an OAuth caller as the authorization event alone; each strictly validated (an unknown member is refused), sequenced per source with `previousSourceEventDigest`, digested, and posted to `POST /v1/audit-log/events`. For the full lifecycle of a tool call (`session.established`, then `tool.call.started` / `completed` / `failed` / `denied` under one correlation id) build an `McpAuditTrail` with `createMcpAuditTrail({ reporter: createHelixAuditReporter({ baseUrl, apiKey }), serviceDid })`, pass `audit.toolAuditSink()` as `auditSink`, and wrap each call in `audit.beginToolCall({ toolName }).run(...)`, as `examples/order-management` does. No event ever holds tool arguments, a response, a bearer token or a credential; an OAuth subject is recorded as a keyed commitment; tool names are withheld unless `includeToolNames` is set.
+The audit log holds typed producer events (KYA-OS AAP-1). A trail's `toolAuditSink()` records each decision as typed events: a KYA-OS caller (story F-2) as `proof.verified` (verification code `KYAOS_PROOF_<level>`, with `_CACHED` when a status was not read live) then `authorization.approved` / `authorization.denied`, a request proof the local verifier refused as `proof.rejected` by its first reason code, an OAuth caller as the authorization event alone; each strictly validated (an unknown member is refused), sequenced per source with `previousSourceEventDigest` and digested. The gate also records the lifecycle of each tool call (`session.established`, then `tool.call.started` / `completed` / `failed` / `denied` under one correlation id). No event ever holds tool arguments, a response, a bearer token or a credential; an OAuth subject is recorded as a keyed commitment; tool names are withheld unless `includeToolNames` is set.
 
-## Audit delivery to the recorder (KYA-OS A-2, AAP-2 Chained)
+## Audit: the gate sends it by itself
 
-Audit events go to the HelixID recorder (`POST /v1/audit/submissions`), which
-assigns sequence, epoch, predecessor and time and signs a receipt. The server
-never chooses any of those.
+Set `HELIX_API_KEY` (this service's API key, from the console) in the service's environment. There is nothing else to set up.
+
+- Audit goes to `https://api.helixid.dev`, always.
+- When `HELIX_API_URL` is set to a different address (a self-hosted Helix server), audit goes there too, with the same key. When both are the same address there is one logger.
+- `DEFAULT_HELIX_API_URL` replaces `https://api.helixid.dev`, for local testing and development. It is used as written.
+- At startup the gate asks each address whether this key may write audit for this service and prints `HelixID: audit OK`, or the exact reason it is not (`HELIX_API_KEY is not set`, the address could not be reached, the key was refused, the key is another service's).
+- A write that fails is a console warning, `HelixID: audit write failed: <reason>` (at most one line per 30 s). The tool call still runs.
+
+Events go to the HelixID recorder (`POST /v1/audit/submissions`), which assigns sequence, epoch, predecessor and time and signs a receipt. The server never chooses any of those.
+
+To change the defaults, pass `audit` settings to the gate; pass `audit: false` for no audit, or an `McpAuditTrail` of your own to send it somewhere else:
 
 ```ts
-const audit = createMcpAuditTrail({
-  reporter: createHelixAuditDelivery({ baseUrl, apiKey, delivery: 'required' }),
-  serviceDid,
-});
-const call = audit.beginToolCall({ toolName });
-auditToolHandlers(server, call); // before the tools are registered
+app.use(helixMcpGate({ resource, verifier, toolScopes, audit: { includeToolNames: true } }));
 ```
 
-| `delivery` | What it means |
+| `audit.delivery` | What it means |
 |---|---|
-| `required` (default) | The intent's signed receipt is obtained before the handler runs; if it cannot be, the call answers `audit_delivery_failed` and the handler does not run. If the terminal append fails after the handler ran, the result is marked `_meta["org.kya-os/audit"] = { status: "degraded", reason }` with `isError`. |
-| `buffered` | Events go to a durable outbox (`outboxDir`) keyed by `(sourceId, eventId)` and are delivered in the background, in order per source; the outbox survives a restart. An ephemeral outbox is refused at startup. |
-| `best-effort` | Refused unless `acceptAap1: true`: delivery is attempted and failures are only reported (AAP-1, capture only). |
+| `best-effort` (default) | Delivery is attempted before the call goes on; a failure is a warning and the call runs. |
+| `required` | Fail closed. The intent's signed receipt is obtained before the handler runs; if it cannot be, the call answers `audit_delivery_failed` and the handler does not run. If the terminal append fails after the handler ran, the result is marked `_meta["org.kya-os/audit"] = { status: "degraded", reason }` with `isError`. |
+| `buffered` | Events go to a durable outbox (`audit.outboxDir`) keyed by `(sourceId, eventId)` and are delivered in the background, in order per source; the outbox survives a restart. |
 
-The order-management sample reads `AUDIT_DELIVERY`, `AUDIT_OUTBOX_DIR` and `AUDIT_ACCEPT_AAP1`.
+`createGateAudit({ serviceDid })` builds the same trail outside the gate (its `check()` prints the startup line), and `createHelixAuditDelivery({ baseUrl, apiKey })` is one delivery to one address, for a trail you assemble yourself. The order-management sample reads `AUDIT_DELIVERY` and `AUDIT_OUTBOX_DIR`.
 
 ## Serving the service's KYA-OS identity (Entity Card, story C-A)
 
@@ -265,7 +264,7 @@ Every status list the local verifier reads is held to SPEC.md §6.6 before a bit
 - **Proof first.** A list is fetched (`createResolutionFetch` by default: https only, a host written as an IP must be public unicast, same-origin redirects, 5 s, 1 MiB; pass your SafeFetch as `fetch` to pin the connection too), its `DataIntegrityProof` (`eddsa-jcs-2022`, or the §6.2 `Ed25519Signature2020`) is verified against its issuer's `assertionMethod` key, and only then are the bits inflated (multibase `u` + GZIP, MSB first). Unreachable, malformed, unsigned, badly signed, wrong-purpose and out-of-range lists, and lists outside their window, are refused (`status_unavailable`, `status_list_malformed`, `status_list_proof_invalid`, `status_list_mismatch`, `status_entry_malformed`, `status_stale`).
 - **Both formats.** W3C Bitstring Status List v1.0 (what Helix issues, one list per issuer DID) and StatusList2021 (read for Core L3.11).
 - **The keeper.** A list counts only when its `issuer` keeps the URL: `statusListIssuers` (issuer DID to exact URLs or `https:` origins) first, then the pinned root (`resourceOwner`), then the credential's own issuer.
-- **The card's own entry.** A card that declares `revocation` is read the same way (SPEC-ENTITY-CARD §10.3), with the card's DID as the default keeper: a set bit refuses the call (`status_revoked`), and a list the card's DID does not keep, with no `statusListIssuers` binding for its URL, refuses it too (`status_list_mismatch`). A HelixID-hosted agent's card names its identity credential's entry on the Helix issuer's list, so a service bind that list's exact URL to the Helix issuer (not its origin: per-issuer lists share it).
+- **The card's own entry.** A card that declares `revocation` is read the same way (SPEC-ENTITY-CARD §10.3): a set bit refuses the call (`status_revoked`). The entry is the agent's identity credential's, which the agent's account issues, so the list must be signed by the `controller` the agent's DID document names (its account's DID), or by the agent's own DID when the document names no controller; any other signer refuses the call (`status_list_mismatch`). A HelixID-hosted agent needs no configuration here: its document names its account, and the account signs the list.
 - **Chain walk.** Root to leaf, stopping at the first revoked or unresolvable hop; `fresh` is the AND of every read and is on every `VerificationReport`.
 - **Cache.** `statusCache` (a `kyaos.verifier.StatusCache`, or its options): `statusCacheTtl` (default 300 s), `highPrivilegeScopes` held to `highPrivilegeTtl` (≤ 60 s), `maxStaleSeconds` (a list read inside its window may be served past `validUntil` that long). A cached read is `fresh: false`, which demotes a Card L3 request to L2, so the guard reads every list live, past the cache, for a tool whose minimum level is L3 (`verifyCall({ liveStatus: true })`); the cache serves tools at L2 or below. With several instances, give the cache a `RedisStatusCacheStore` (any client with ioredis's `get`/`set PX`/`del`/`incr`), next to the `RedisNonceStore`.
 

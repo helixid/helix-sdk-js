@@ -46,9 +46,9 @@ helix did create --method web --domain example.com --wallet ./issuer.enc
 helix did create --method web --domain example.com --wallet ./issuer.enc --no-status-list
 ```
 
-Agents don't use this command — agent self-custody has been retired.
-Agents onboard via the API (`POST /v1/onboard`), which generates and holds
-the agent's key server-side.
+Agents don't use this command. An agent is created in the console: by
+default Helix holds its key and hosts its DID document. To keep your own key,
+use `helix init` (below).
 
 Status-list flags (did:web only): `--no-status-list` to opt out,
 `--status-list-length <bits>`, `--status-list-output <path>`,

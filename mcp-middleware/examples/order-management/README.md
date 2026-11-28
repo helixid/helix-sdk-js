@@ -80,8 +80,10 @@ SERVICE_DID=did:web:orders.example pnpm --filter @helixid/example-mcp-order-mana
   agent's card attested, status read live. `KYAOS_MINIMUM_LEVEL`, `KYAOS_TOOL_LEVELS` (`lookup_order=L2`) and
   `KYAOS_L3_MINUS_SATISFIES_L3=0` change that; a call below a tool's minimum answers 401 with `derivedLevel`
   and `requiredLevel`. The handshake tool accepts any verified level.
-- `HELIX_API_URL` + `HELIX_API_KEY` turn on the audit sink (`POST /v1/audit-log/events`); nothing else talks to the API.
-  `HELIX_API_URL` is required whenever `HELIX_API_KEY` is set, so the sink never falls back to the hosted production API.
+- `HELIX_API_KEY` (this service's key) turns on audit (`POST /v1/audit/submissions`); nothing else talks to the API.
+  Audit goes to `https://api.helixid.dev`, and also to `HELIX_API_URL` when that is set to another address.
+  For a local run set `DEFAULT_HELIX_API_URL` to your local server, so nothing is sent to the hosted API.
+  At startup the server prints `HelixID: audit OK`, or the exact reason it is not. A failed audit write is a warning; the tool call still runs.
 
 ## With a real authorization server
 
@@ -148,8 +150,9 @@ received. The tools themselves (`src/orders.ts`) contain no auth code.
 |---|---|---|
 | `PORT`, `HOST` | `3700`, `127.0.0.1` | Listen address |
 | `MCP_RESOURCE` | `http://localhost:$PORT/mcp` | Public URL of the MCP endpoint; the OAuth audience |
-| `HELIX_API_URL` | none | HelixID API the audit sink writes to |
-| `HELIX_API_KEY` | none | Account API key; enables the audit sink |
+| `HELIX_API_KEY` | none | This service's API key; turns audit on |
+| `HELIX_API_URL` | none | A second HelixID API the audit is also written to (a self-hosted server) |
+| `DEFAULT_HELIX_API_URL` | `https://api.helixid.dev` | Replaces the first audit address, for local testing |
 | `SERVICE_DID` | none | This server's DID: turns on in-process KYA-OS verification (proof audience and chain resource) |
 | `KYAOS_TRUSTED_ISSUERS`, `KYAOS_TRUSTED_ROOTS` | `*`, any | Attestation issuers and root-hop issuers the verifier trusts (comma-separated DIDs) |
 | `KYAOS_MAX_CHAIN_LENGTH` | `10` | Longest carried chain read |
