@@ -166,7 +166,8 @@ export class HttpAuditRecorderClient implements AuditRecorderClient {
     if (res.ok) return;
     const body = (await res.json().catch(() => undefined)) as { error?: { code?: string; message?: string } } | undefined;
     const code = body?.error?.code;
-    if (res.status === 401) throw new AuditDeliveryError(`${this.baseUrl} refused the API key (401)`, 401, code);
+    // The hosted API answers an unknown or revoked key with 403 ACCOUNT_AUTH_REQUIRED, a self-hosted server with 401.
+    if (res.status === 401 || code === 'ACCOUNT_AUTH_REQUIRED') throw new AuditDeliveryError(`${this.baseUrl} refused the API key (${res.status})`, res.status, code);
     if (res.status === 403) throw new AuditDeliveryError(`this API key cannot write audit for ${producer} (403)`, 403, code);
     throw new AuditDeliveryError(`${this.baseUrl}/v1/audit/check answered ${res.status}${code ? ` ${code}` : ''}`, res.status, code);
   }

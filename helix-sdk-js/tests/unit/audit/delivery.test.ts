@@ -180,7 +180,9 @@ describe('HttpAuditRecorderClient.check', () => {
     const cases: Array<[typeof fetch, string, number | undefined, string | undefined]> = [
       [async () => { throw new TypeError('fetch failed'); }, 'https://api.example.com could not be reached', undefined, undefined],
       [answer(401, JSON.stringify({ error: { code: 'API_KEY_INVALID' } })), 'https://api.example.com refused the API key (401)', 401, 'API_KEY_INVALID'],
+      [answer(403, JSON.stringify({ error: { code: 'ACCOUNT_AUTH_REQUIRED' } })), 'https://api.example.com refused the API key (403)', 403, 'ACCOUNT_AUTH_REQUIRED'],
       [answer(403, '{}'), 'this API key cannot write audit for did:web:orders.example.com (403)', 403, undefined],
+      [answer(403, JSON.stringify({ error: { code: 'AUDIT_UNAUTHORIZED_SUBMISSION' } })), 'this API key cannot write audit for did:web:orders.example.com (403)', 403, 'AUDIT_UNAUTHORIZED_SUBMISSION'],
       [answer(404, 'not json'), 'https://api.example.com/v1/audit/check answered 404', 404, undefined],
       [answer(503, JSON.stringify({ error: { code: 'AUDIT_JOURNAL_FAILURE' } })), 'https://api.example.com/v1/audit/check answered 503 AUDIT_JOURNAL_FAILURE', 503, 'AUDIT_JOURNAL_FAILURE'],
     ];
