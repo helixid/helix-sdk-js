@@ -41,8 +41,8 @@ afterEach(async () => {
   server = undefined;
 });
 
-async function start(recorder: FakeRecorder): Promise<{ base: string; store: OrderStore }> {
-  const audit = createMcpAuditTrail({ reporter: createAuditDelivery({ recorder }), serviceDid: 'did:web:orders.example' });
+async function start(recorder: FakeRecorder, delivery: 'required' | 'best-effort' = 'required'): Promise<{ base: string; store: OrderStore }> {
+  const audit = createMcpAuditTrail({ reporter: createAuditDelivery({ recorder, delivery, onDeliveryFailure: () => undefined }), serviceDid: 'did:web:orders.example' });
   const store = createOrderStore();
   server = createOrderServer({
     resource: 'http://localhost/mcp',
@@ -105,5 +105,16 @@ describe('order-management sample with required audit delivery', () => {
     expect(store.get('ORD-1001')?.status).toBe('refunded');
     expect(answer.body.result?.isError).toBe(true);
     expect(answer.body.result?._meta?.[AUDIT_META_KEY]).toEqual({ status: 'degraded', reason: 'Required terminal audit delivery failed after the tool ran' });
+  });
+
+  it('by default (best-effort) the refund runs even when nothing can be recorded', async () => {
+    const recorder = new FakeRecorder();
+    for (const type of ['session.established', 'authorization.approved', 'tool.call.started', 'tool.call.completed']) recorder.failOn.add(type);
+    const { base, store } = await start(recorder, 'best-effort');
+    const answer = await refund(base, 'ORD-1001');
+    expect(answer.status).toBe(200);
+    expect(answer.body.result?.isError).toBeFalsy();
+    expect(answer.body.result?._meta?.[AUDIT_META_KEY]).toBeUndefined();
+    expect(store.get('ORD-1001')?.status).toBe('refunded');
   });
 });

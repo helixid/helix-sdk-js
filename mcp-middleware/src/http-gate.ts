@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { kyaos as sdk } from '@helixid/sdk-js';
 import { type McpAuditTrail, type ToolCallAudit } from './audit.js';
 import { runAuditedTool, type AuditedToolResult } from './audit-delivery.js';
+import { createGateAudit, isAuditTrail, type GateAudit, type GateAuditCheck, type GateAuditSettings } from './gate-audit.js';
 import { delegationContextOf, runWithDelegation, type DelegationContext } from './delegation/outbound.js';
 import { AuthorizationServerUnavailableError } from './errors.js';
 import { deferredNonceStoreFromEnv } from './kyaos/nonce-store-env.js';
@@ -30,12 +31,21 @@ export interface HelixMcpGateOptions extends MCPMiddlewareOptions {
   /** `scopes_supported` in the RFC 9728 metadata; default every scope in toolScopes, resourceScopes and promptScopes. */
   scopesSupported?: string[];
   /**
-   * The tool-call lifecycle (KYA-OS AAP-1): `session.established`, then
-   * `tool.call.started` / `completed` / `failed` (through `wrapTool`), or
-   * `tool.call.denied` when the gate refuses. Its `toolAuditSink()` is the
-   * guard's `auditSink` unless one is given.
+   * Audit. Left out, the gate sends it by itself with `HELIX_API_KEY`: to
+   * `https://api.helixid.dev` (or `DEFAULT_HELIX_API_URL`), and to
+   * `HELIX_API_URL` too when that is set to a different address. At startup
+   * it prints `HelixID: audit OK` or the exact reason it is not. A write that
+   * fails is a warning and the tool call runs. Pass settings to change that
+   * (`{ includeToolNames: true }`, `{ delivery: 'required' }`), a trail of
+   * your own to send it elsewhere, or `false` for none.
+   *
+   * What is recorded (KYA-OS AAP-1): every decision, and the tool-call
+   * lifecycle: `session.established`, then `tool.call.started` /
+   * `completed` / `failed` (through `wrapTool`), or `tool.call.denied` when
+   * the gate refuses. The trail's `toolAuditSink()` is the guard's
+   * `auditSink` unless one is given.
    */
-  audit?: McpAuditTrail;
+  audit?: McpAuditTrail | GateAuditSettings | false;
   /**
    * The KYA-OS layer (story L2-A): the handshake tool (open to anonymous
    * agents, listed with no scope and any level), sessions, and a
@@ -81,6 +91,10 @@ export type HelixMcpGate = ((req: GatedRequest, res: ServerResponse, next: GateN
   readonly metadata: ProtectedResourceMetadata;
   readonly metadataUrl: string;
   readonly mcpPath: string;
+  /** The trail the gate records through, or undefined when audit is off. */
+  readonly audit: McpAuditTrail | undefined;
+  /** The startup check of the built-in audit, one result per address; empty for a trail of your own or `audit: false`. */
+  readonly auditReady: Promise<GateAuditCheck[]>;
 };
 
 const DEFAULT_MAX_BODY_BYTES = 1_000_000;
@@ -162,7 +176,19 @@ const isBuiltVerifier = (value: unknown): boolean => typeof (value as { verifyCa
  * message is verified. Any other path goes to `next()`.
  */
 export function helixMcpGate(options: HelixMcpGateOptions): HelixMcpGate {
-  const { resource, authorizationServers, resourceName, scopesSupported, audit, kyaos, env, maxBodyBytes, trustProxy, onServerError, ...auth } = options;
+  const { resource, authorizationServers, resourceName, scopesSupported, audit: auditOption, kyaos, env, maxBodyBytes, trustProxy, onServerError, ...auth } = options;
+  // Audit: a trail of the host's own, none, or the one the gate builds and checks by itself.
+  let ownAudit: GateAudit | undefined;
+  if (auditOption !== false && !isAuditTrail(auditOption)) {
+    ownAudit = createGateAudit({
+      ...auditOption,
+      serviceDid: auth.serviceDid ?? auth.expectedTargetService ?? (auth.verifier as { serviceDid?: string } | undefined)?.serviceDid,
+      env: env ?? process.env,
+    });
+  }
+  const audit: McpAuditTrail | undefined = isAuditTrail(auditOption) ? auditOption : ownAudit?.trail;
+  const auditReady: Promise<GateAuditCheck[]> =
+    ownAudit !== undefined && (auditOption as GateAuditSettings | undefined)?.startupCheck !== false ? ownAudit.check().catch(() => []) : Promise.resolve([]);
   // The handshake needs an identified caller, not a scope: listed with none, at any level (it opens a session, it acts on nothing).
   const toolScopes = kyaos && auth.toolScopes ? { ...auth.toolScopes, [kyaos.handshakeToolName]: [] } : auth.toolScopes;
   // The replay store: the KYA-OS runtime's, else the one the environment names (KYAOS_NONCE_STORE), shared by every instance that names it.
@@ -369,5 +395,5 @@ export function helixMcpGate(options: HelixMcpGateOptions): HelixMcpGate {
     }
     handle(req, res, next).catch((error: unknown) => serverError(res, error));
   };
-  return Object.assign(gate, { guard, metadata, metadataUrl, mcpPath });
+  return Object.assign(gate, { guard, metadata, metadataUrl, mcpPath, audit, auditReady });
 }

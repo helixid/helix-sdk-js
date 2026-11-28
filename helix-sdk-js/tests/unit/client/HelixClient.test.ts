@@ -157,18 +157,6 @@ describe('HelixClient Branch Coverage', () => {
       expect(mockHttp.get).toHaveBeenCalledWith('/v1/status-list/iss%20list');
     });
 
-    it('records audit events only with an API key, and hands an audit sink to an AuditTrail', async () => {
-      mockHttp.post.mockResolvedValue({});
-      const event = { eventId: 'e1' } as never;
-      await enterprise.recordAuditEvent(event);
-      expect(mockHttp.post).toHaveBeenCalledWith('/v1/audit-log/events', event);
-      await enterprise.auditSink().append({ event } as never);
-      expect(mockHttp.post).toHaveBeenCalledTimes(2);
-      mockHttp.post.mockClear();
-      await client.recordAuditEvent(event);
-      expect(mockHttp.post).not.toHaveBeenCalled();
-    });
-
     it('registerVC posts the signed credential', async () => {
       mockHttp.post.mockResolvedValue({ vcId: 'vc-grant', alreadyRegistered: false });
       const res = await enterprise.registerVC({ id: 'vc-grant' } as any);

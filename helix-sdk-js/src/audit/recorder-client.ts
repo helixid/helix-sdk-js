@@ -69,6 +69,12 @@ export interface AuditRecorderSubmission {
 /** The recorder port: authority fields are deliberately absent. */
 export interface AuditRecorderClient {
   submit(submission: AuditRecorderSubmission): Promise<SignedAuditEntry>;
+  /**
+   * Whether this client could submit for `producer` (a DID) right now: it
+   * resolves when the recorder is reachable and accepts the credential for
+   * that producer, and rejects with the reason otherwise. Nothing is recorded.
+   */
+  check?(producer: string): Promise<void>;
 }
 
 /** A submission the recorder did not record (transport failure, a refusal, or an answer that does not bind the event). */
@@ -122,21 +128,47 @@ export function auditSubmissionWire(submission: AuditRecorderSubmission): Record
 export interface HttpAuditRecorderClientOptions {
   /** The HelixID API (or a self-hosted recorder) base URL. No default. */
   baseUrl: string;
-  /** Admin or account API key, sent as the bearer token. */
+  /** The service's API key (hosted HelixID), or a self-hosted server's admin key, sent as the bearer token. */
   apiKey: string;
   timeoutMs?: number;
   /** Injectable for tests. */
   fetch?: typeof fetch;
 }
 
-/** The recorder over HTTP: `POST /v1/audit/submissions`, answered with `{ entry }`. */
+/**
+ * The recorder over HTTP: `POST /v1/audit/submissions`, answered with
+ * `{ entry }`; `check()` asks `POST /v1/audit/check`, which records nothing.
+ */
 export class HttpAuditRecorderClient implements AuditRecorderClient {
+  /** The base URL as given, without trailing slashes. */
+  readonly baseUrl: string;
   private readonly url: string;
   private readonly doFetch: typeof fetch;
 
   constructor(private readonly options: HttpAuditRecorderClientOptions) {
-    this.url = `${options.baseUrl.replace(/\/+$/, '')}/v1/audit/submissions`;
+    this.baseUrl = options.baseUrl.replace(/\/+$/, '');
+    this.url = `${this.baseUrl}/v1/audit/submissions`;
     this.doFetch = options.fetch ?? fetch;
+  }
+
+  async check(producer: string): Promise<void> {
+    let res: Response;
+    try {
+      res = await this.doFetch(`${this.baseUrl}/v1/audit/check`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${this.options.apiKey}` },
+        body: JSON.stringify({ producer }),
+        signal: AbortSignal.timeout(this.options.timeoutMs ?? 5_000),
+      });
+    } catch (error) {
+      throw new AuditDeliveryError(`${this.baseUrl} could not be reached`, undefined, undefined, { cause: error });
+    }
+    if (res.ok) return;
+    const body = (await res.json().catch(() => undefined)) as { error?: { code?: string; message?: string } } | undefined;
+    const code = body?.error?.code;
+    if (res.status === 401) throw new AuditDeliveryError(`${this.baseUrl} refused the API key (401)`, 401, code);
+    if (res.status === 403) throw new AuditDeliveryError(`this API key cannot write audit for ${producer} (403)`, 403, code);
+    throw new AuditDeliveryError(`${this.baseUrl}/v1/audit/check answered ${res.status}${code ? ` ${code}` : ''}`, res.status, code);
   }
 
   async submit(submission: AuditRecorderSubmission): Promise<SignedAuditEntry> {

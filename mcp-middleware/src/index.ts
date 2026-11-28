@@ -5,7 +5,10 @@ export { helixMcpGate } from './http-gate.js';
 export type { HelixMcpGate, HelixMcpGateOptions, HelixMcpRequestState, GatedRequest, GateNext } from './http-gate.js';
 export type { MCPMiddleware, AuthorizedCaller as MiddlewareCaller } from './middleware.js';
 export { createJwtValidator, createIntrospectionValidator, createOAuthValidator, cnfJktOf } from './oauth.js';
-export { createHelixAuditSink, createHelixAuditReporter, createMcpAuditTrail, McpAuditTrail, ToolCallAudit } from './audit.js';
+export { createMcpAuditTrail, McpAuditTrail, ToolCallAudit } from './audit.js';
+// The audit the gate sends by itself: api.helixid.dev, and HELIX_API_URL when it differs.
+export { AUDIT_OK_LINE, HELIX_AUDIT_API_URL, createGateAudit, helixAuditUrls } from './gate-audit.js';
+export type { GateAudit, GateAuditCheck, GateAuditLog, GateAuditOptions, GateAuditSettings } from './gate-audit.js';
 export { serveIdentity, resolveServerCard } from './identity.js';
 export type { ServeIdentityOptions, ServedIdentity } from './identity.js';
 export { DEFAULT_TRUSTED_ISSUERS } from './credentials.js';
@@ -29,8 +32,6 @@ export type { AuthResult, OAuthJwtOptions, OAuthIssuerOptions, OAuthIntrospectio
 export type {
   AuditSink,
   ToolAuditEvent,
-  HelixAuditSinkOptions,
-  HelixAuditReporterOptions,
   McpAuditTrailOptions,
   McpAuditContext,
   ToolCallAuditOptions,

@@ -15,7 +15,9 @@
  * `tool.call.started` / `completed` / `failed` / `denied`) under one
  * correlation id. Every event goes through the SDK's `AuditTrail`: strictly
  * validated, references bounded, sequenced per source, digested, and handed
- * to a reporter (`createHelixAuditReporter`: `POST /v1/audit-log/events`).
+ * to a reporter. The gate builds the trail and its reporters by itself
+ * (`./gate-audit.ts`: `POST /v1/audit/submissions`); build one here only for
+ * a destination of your own.
  *
  * No event ever holds tool arguments, a response, a bearer token or a credential. An
  * OAuth subject enters only as a keyed commitment under a key the trail
@@ -105,49 +107,6 @@ export interface ToolAuditEvent {
 /** Receives every decision for an identified caller. Await-ed before the tool runs. */
 export type AuditSink = (event: ToolAuditEvent) => void | Promise<void>;
 
-export interface HelixAuditReporterOptions {
-  /** HelixID API base URL (pass your own; there is no default). */
-  baseUrl: string;
-  /** Admin or enterprise account API key, sent as the bearer token. */
-  apiKey: string;
-  timeoutMs?: number;
-  /** Injectable for tests. */
-  fetch?: typeof fetch;
-}
-
-export interface HelixAuditSinkOptions extends HelixAuditReporterOptions {
-  /** This server's DID: the producer of every event and the resource of every call. Required unless the middleware reports one per event. */
-  serviceDid?: string;
-  /** Names this producer source; default `mcp-middleware:<serviceDid>`. */
-  sourceId?: string;
-  /** Record tool names (`action.name`). Default false: a tool name is often sensitive in itself. */
-  includeToolNames?: boolean;
-}
-
-/**
- * The reporter behind every Helix-backed trail: posts each recorded event,
- * exactly as the trail built it, to `POST /v1/audit-log/events`. Built on
- * plain `fetch`, not `HelixClient`, so the middleware needs no SDK client
- * for audit alone. A non-2xx answer is an error (the trail's record fails;
- * the middleware reports it through `onAuditError` and the tool call goes on).
- */
-export function createHelixAuditReporter(options: HelixAuditReporterOptions): AuditEntrySink {
-  const base = options.baseUrl.replace(/\/+$/, '');
-  const doFetch = options.fetch ?? fetch;
-  return {
-    async append(entry: AuditTrailEntry): Promise<void> {
-      const res = await doFetch(`${base}/v1/audit-log/events`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${options.apiKey}` },
-        // The canonical text is the event's JSON; the API re-derives the same digest from it.
-        body: entry.canonical,
-        signal: AbortSignal.timeout(options.timeoutMs ?? 5_000),
-      });
-      if (!res.ok) throw new Error(`audit-log/events responded ${res.status}`);
-    },
-  };
-}
-
 /** What every event of a tool call shares; each member overrides the current `beginToolCall()` context. */
 export interface McpAuditContext {
   actor?: PartyRef;
@@ -158,7 +117,7 @@ export interface McpAuditContext {
 }
 
 export interface McpAuditTrailOptions {
-  /** Where recorded entries go: `createHelixAuditReporter`, a `MemoryAuditSink`, ... */
+  /** Where recorded entries go: `createHelixAuditDelivery`, a `MemoryAuditSink`, ... */
   reporter: AuditEntrySink;
   /** This server's DID: the default producer (as a pairwise DID) and the resource of every event. */
   serviceDid?: string;
@@ -573,21 +532,4 @@ export class McpAuditTrail {
 
 export function createMcpAuditTrail(options: McpAuditTrailOptions): McpAuditTrail {
   return new McpAuditTrail(options);
-}
-
-/**
- * The middleware's `auditSink` backed by the HelixID API: a trail whose
- * reporter posts every typed event to `POST /v1/audit-log/events`, with the
- * legacy decision translated by `McpAuditTrail.toolAuditSink()`. For the
- * call lifecycle events too, build the trail yourself with
- * `createMcpAuditTrail({ reporter: createHelixAuditReporter(...) })`.
- */
-export function createHelixAuditSink(options: HelixAuditSinkOptions): AuditSink {
-  const { serviceDid, sourceId, includeToolNames, ...reporter } = options;
-  return createMcpAuditTrail({
-    reporter: createHelixAuditReporter(reporter),
-    ...(serviceDid !== undefined ? { serviceDid } : {}),
-    ...(sourceId !== undefined ? { sourceId } : {}),
-    ...(includeToolNames !== undefined ? { includeToolNames } : {}),
-  }).toolAuditSink();
 }

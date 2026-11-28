@@ -1,4 +1,4 @@
-import { kyaos } from '@helixid/sdk-js';
+import { auditFailureWarner, kyaos } from '@helixid/sdk-js';
 import type { ToolAuditEvent } from './audit.js';
 import { extractCredential } from './credentials.js';
 import { AuthorizationServerUnavailableError, LevelError, MCPAuthError, ProofError, ToolScopeError } from './errors.js';
@@ -109,12 +109,14 @@ export function helixidMCPMiddleware(options: MCPMiddlewareOptions): MCPMiddlewa
     ...(ctx.userAgent !== undefined ? { userAgent: ctx.userAgent } : {}),
   });
 
+  // A failed audit write never blocks the call: it is a warning (or `onAuditError`'s to handle).
+  const auditFailed = options.onAuditError ?? auditFailureWarner();
   const deliver = async (event: ToolAuditEvent): Promise<void> => {
     if (!options.auditSink) return;
     try {
       await options.auditSink(event);
     } catch (err) {
-      options.onAuditError?.(err);
+      auditFailed(err);
     }
   };
 

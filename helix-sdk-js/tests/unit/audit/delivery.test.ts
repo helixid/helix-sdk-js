@@ -7,8 +7,9 @@
 /**
  * Story A-2 on the producer side: the recorder client, the outboxes (the
  * reference outbox contract, restart durability, dead letters) and the three
- * delivery modes (required by default, buffered refusing an ephemeral outbox,
- * best-effort only with AAP-1 accepted).
+ * delivery modes (best-effort by default: a failed write warns and the record
+ * goes on; required failing closed; buffered refusing an ephemeral outbox),
+ * and the recorder check behind the startup line.
  */
 
 import { mkdtempSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -16,9 +17,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import {
+  AUDIT_WARNING_INTERVAL_MS,
   AuditDeliveryConfigError,
   AuditDeliveryError,
   AuditDeliverySink,
+  DEFAULT_AUDIT_DELIVERY,
+  auditFailureReason,
+  auditFailureWarner,
   AuditOutboxConflictError,
   AuditTrail,
   DurableOutbox,
@@ -150,6 +155,48 @@ describe('HttpAuditRecorderClient', () => {
   });
 });
 
+describe('HttpAuditRecorderClient.check', () => {
+  it('asks POST /v1/audit/check for the producer and records nothing', async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const client = new HttpAuditRecorderClient({
+      baseUrl: 'https://api.example.com/',
+      apiKey: 'k1',
+      fetch: async (url, init) => {
+        calls.push({ url: String(url), init: init! });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    await expect(client.check('did:web:orders.example.com')).resolves.toBeUndefined();
+    expect(client.baseUrl).toBe('https://api.example.com');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe('https://api.example.com/v1/audit/check');
+    expect(calls[0]!.init.method).toBe('POST');
+    expect((calls[0]!.init.headers as Record<string, string>)['authorization']).toBe('Bearer k1');
+    expect(JSON.parse(String(calls[0]!.init.body))).toEqual({ producer: 'did:web:orders.example.com' });
+  });
+
+  it('names the exact reason: unreachable, key refused, key not this service\'s, any other answer', async () => {
+    const answer = (status: number, body: string): typeof fetch => async () => new Response(body, { status });
+    const cases: Array<[typeof fetch, string, number | undefined, string | undefined]> = [
+      [async () => { throw new TypeError('fetch failed'); }, 'https://api.example.com could not be reached', undefined, undefined],
+      [answer(401, JSON.stringify({ error: { code: 'API_KEY_INVALID' } })), 'https://api.example.com refused the API key (401)', 401, 'API_KEY_INVALID'],
+      [answer(403, '{}'), 'this API key cannot write audit for did:web:orders.example.com (403)', 403, undefined],
+      [answer(404, 'not json'), 'https://api.example.com/v1/audit/check answered 404', 404, undefined],
+      [answer(503, JSON.stringify({ error: { code: 'AUDIT_JOURNAL_FAILURE' } })), 'https://api.example.com/v1/audit/check answered 503 AUDIT_JOURNAL_FAILURE', 503, 'AUDIT_JOURNAL_FAILURE'],
+    ];
+    for (const [fetchStub, message, status, code] of cases) {
+      const error = await new HttpAuditRecorderClient({ baseUrl: 'https://api.example.com', apiKey: 'k', fetch: fetchStub }).check('did:web:orders.example.com').catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(AuditDeliveryError);
+      expect((error as AuditDeliveryError).message).toBe(message);
+      expect((error as AuditDeliveryError).status).toBe(status);
+      expect((error as AuditDeliveryError).code).toBe(code);
+    }
+    expect(auditFailureReason(await new HttpAuditRecorderClient({ baseUrl: 'https://api.example.com', apiKey: 'k', fetch: async () => { throw new TypeError('fetch failed'); } }).check('did:web:x').catch((e: unknown) => e))).toBe(
+      'https://api.example.com could not be reached: fetch failed',
+    );
+  });
+});
+
 describe('outboxes', () => {
   it('pass the reference outbox contract, memory and durable', async () => {
     assertAuditOutboxContract(await evaluateAuditOutboxProviderContract(() => new MemoryAuditOutbox()));
@@ -253,21 +300,21 @@ describe('outboxes', () => {
 });
 
 describe('AuditDeliverySink', () => {
-  it('refuses misconfiguration at startup: an unknown mode, buffered without a durable outbox, best-effort without accepting AAP-1', () => {
+  it('refuses misconfiguration at startup: an unknown mode, buffered without a durable outbox; best-effort is the default', () => {
     const recorder = new FakeRecorder();
     expect(() => createAuditDelivery({ recorder, delivery: 'sometimes' as never })).toThrow(AuditDeliveryConfigError);
     expect(() => createAuditDelivery({ recorder, delivery: 'buffered' })).toThrow(/durable outbox/);
     expect(() => createAuditDelivery({ recorder, delivery: 'buffered', outbox: new MemoryAuditOutbox() })).toThrow(/ephemeral outbox is refused/);
-    expect(() => createAuditDelivery({ recorder, delivery: 'best-effort' })).toThrow(/AAP-1 only/);
-    expect(createAuditDelivery({ recorder }).delivery).toBe('required');
-    expect(createAuditDelivery({ recorder }).profile).toBe('AAP-2');
-    expect(createAuditDelivery({ recorder, delivery: 'best-effort', acceptAap1: true }).profile).toBe('AAP-1');
+    expect(DEFAULT_AUDIT_DELIVERY).toBe('best-effort');
+    expect(createAuditDelivery({ recorder }).delivery).toBe('best-effort');
+    expect(createAuditDelivery({ recorder }).profile).toBe('AAP-1');
+    expect(createAuditDelivery({ recorder, delivery: 'required' }).profile).toBe('AAP-2');
   });
 
-  it('required (default): the record carries the signed receipt, and fails when it cannot be obtained', async () => {
+  it('required: the record carries the signed receipt, and fails when it cannot be obtained', async () => {
     const recorder = new FakeRecorder();
     const failures = vi.fn();
-    const sink = createAuditDelivery({ recorder, ledgerId: 'ledger_x', expectedLedgerEpochId: 'epoch-1', onDeliveryFailure: failures });
+    const sink = createAuditDelivery({ recorder, delivery: 'required', ledgerId: 'ledger_x', expectedLedgerEpochId: 'epoch-1', onDeliveryFailure: failures });
     const trail = trailOver(sink);
     const recorded = await trail.record({ eventType: 'tool.call.started', action: { category: 'tool.call' }, outcome: 'unknown', details: { family: 'tool', phase: 'started', attempt: '1' } });
     expect(recorded.receipt?.recorderReceipt.jws).toBe('receipt-1');
@@ -280,16 +327,45 @@ describe('AuditDeliverySink', () => {
     await trail.settled();
     // The recorder's answer must bind the event, or the record fails.
     const lying: AuditRecorderClient = { submit: async (s) => ({ ...(await new FakeRecorder().submit(s)), eventDigest: `sha256:${'0'.repeat(64)}` }) };
-    await expect(trailOver(createAuditDelivery({ recorder: lying })).record({ eventType: 'tool.call.started', action: { category: 'tool.call' }, outcome: 'unknown', details: { family: 'tool', phase: 'started', attempt: '1' } })).rejects.toThrow(
+    await expect(trailOver(createAuditDelivery({ recorder: lying, delivery: 'required' })).record({ eventType: 'tool.call.started', action: { category: 'tool.call' }, outcome: 'unknown', details: { family: 'tool', phase: 'started', attempt: '1' } })).rejects.toThrow(
       /does not bind/,
     );
   });
 
-  it('best-effort: a failed delivery is reported and the record goes on, with no receipt', async () => {
+  it('best-effort (default): a failed delivery warns once per interval and the record goes on, with no receipt', async () => {
+    const down = new FakeRecorder();
+    down.down = true;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const silent = trailOver(createAuditDelivery({ recorder: down }));
+      const first = await silent.record({ eventType: 'tool.call.started', action: { category: 'tool.call' }, outcome: 'unknown', details: { family: 'tool', phase: 'started', attempt: '1' } });
+      expect(first.receipt).toBeUndefined();
+      await silent.record({ eventType: 'tool.call.completed', action: { category: 'tool.call' }, outcome: 'succeeded', details: { family: 'tool', phase: 'completed', attempt: '1' } });
+      // The second failure falls inside the warning interval: one line, not two.
+      expect(warn.mock.calls.map((call) => call[0])).toEqual(['HelixID: audit write failed: recorder unreachable']);
+    } finally {
+      warn.mockRestore();
+    }
+
+    const lines: string[] = [];
+    let now = 0;
+    const warner = auditFailureWarner({ warn: (line) => lines.push(line), clock: () => now, label: 'https://api.example.com' });
+    warner(new AuditDeliveryError('The audit recorder could not be reached', undefined, undefined, { cause: new Error('connect ECONNREFUSED') }));
+    warner(new Error('held back'));
+    warner('held back too');
+    now = AUDIT_WARNING_INTERVAL_MS;
+    warner('refused (401)');
+    expect(lines).toEqual([
+      'HelixID: audit write failed (https://api.example.com): The audit recorder could not be reached: connect ECONNREFUSED',
+      'HelixID: audit write failed (https://api.example.com): refused (401) (2 more since the last warning)',
+    ]);
+    expect(auditFailureReason(new Error('outer', { cause: 'inner' }))).toBe('outer: inner');
+    expect(auditFailureReason(new Error('outer says inner', { cause: new Error('inner') }))).toBe('outer says inner');
+
     const recorder = new FakeRecorder();
     recorder.down = true;
     const failures = vi.fn();
-    const trail = trailOver(createAuditDelivery({ recorder, delivery: 'best-effort', acceptAap1: true, onDeliveryFailure: failures }));
+    const trail = trailOver(createAuditDelivery({ recorder, delivery: 'best-effort', onDeliveryFailure: failures }));
     const recorded = await trail.record({ eventType: 'tool.call.started', action: { category: 'tool.call' }, outcome: 'unknown', details: { family: 'tool', phase: 'started', attempt: '1' } });
     expect(recorded.receipt).toBeUndefined();
     expect(failures).toHaveBeenCalledTimes(1);

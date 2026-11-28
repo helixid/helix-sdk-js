@@ -94,7 +94,8 @@ export { getBit, buildStatusListCredential, createStatusList, type StatusListCre
 // KYA-OS auditability (story A-1, AAP-1 Recorded): typed producer events,
 // the trail that emits them, references, digests and the evidence vault. The
 // legacy `AuditEvents` catalog is gone; producers record typed events through
-// an `AuditTrail` and `HelixClient.auditSink()`.
+// an `AuditTrail` whose sink delivers to the recorder (`createAuditDelivery`,
+// `POST /v1/audit/submissions`).
 export * from './audit/index.js';
 
 // See the file comment in local-did-cache.ts -- an intentional no-op now

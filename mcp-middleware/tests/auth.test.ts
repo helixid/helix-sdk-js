@@ -1,8 +1,9 @@
 import { generateKeyPairSync, sign as cryptoSign, type KeyObject } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
+import { MemoryAuditSink } from '@helixid/sdk-js';
 import {
   buildProtectedResourceMetadata,
-  createHelixAuditSink,
+  createMcpAuditTrail,
   createJwtValidator,
   helixidMCPMiddleware,
   protectedResourceMetadataUrl,
@@ -310,23 +311,20 @@ describe('audit', () => {
     expect(onAuditError).toHaveBeenCalledTimes(2);
   });
 
-  it('createHelixAuditSink posts typed events to /v1/audit-log/events with the account key', async () => {
-    const f = vi.fn(async () => new Response('{}', { status: 201 }));
-    const sink = createHelixAuditSink({
-      baseUrl: 'http://localhost:3680/',
-      apiKey: 'hak_test',
-      serviceDid: 'did:web:svc',
-      fetch: f as unknown as typeof fetch,
-    });
+  /** The guard's audit sink over a trail whose reporter keeps the events. */
+  const recordingSink = (): { sink: ReturnType<ReturnType<typeof createMcpAuditTrail>['toolAuditSink']>; reporter: MemoryAuditSink } => {
+    const reporter = new MemoryAuditSink();
+    return { sink: createMcpAuditTrail({ reporter, serviceDid: 'did:web:svc' }).toolAuditSink(), reporter };
+  };
+
+  it('the trail\'s sink turns a decision into typed events for this service', async () => {
+    const { sink, reporter } = recordingSink();
     await sink({
       event: 'AUTHZ_DENIED', result: 'denied', timestamp: '2026-01-01T00:00:00.000Z', authMethod: 'oauth',
       oauthSubject: 'user-9', toolName: 't', requiredScope: 'read', effectiveScopes: [],
     });
-    expect(f).toHaveBeenCalledTimes(1);
-    const [url, init] = f.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe('http://localhost:3680/v1/audit-log/events');
-    expect((init.headers as Record<string, string>)['authorization']).toBe('Bearer hak_test');
-    const body = JSON.parse(init.body as string);
+    expect(reporter.events).toHaveLength(1);
+    const body = reporter.events[0]!;
     expect(body).toMatchObject({
       eventType: 'authorization.denied',
       binding: 'urn:kya-os:audit-binding:mcp:2025-11-25',
@@ -339,30 +337,28 @@ describe('audit', () => {
       details: { family: 'authorization', phase: 'denied' },
     });
     // The subject never enters an event; the tool name is withheld by default.
-    expect(init.body as string).not.toContain('user-9');
+    expect(reporter.entries[0]!.canonical).not.toContain('user-9');
     expect(body.action).toEqual({ category: 'authorization' });
   });
 
-  it('createHelixAuditSink needs the server DID to name a producer', () => {
-    expect(() => createHelixAuditSink({ baseUrl: 'http://localhost:1', apiKey: 'k', fetch: vi.fn() as unknown as typeof fetch })).toThrow(/serviceDid/);
+  it('a trail needs the server DID to name a producer', () => {
+    expect(() => createMcpAuditTrail({ reporter: new MemoryAuditSink() })).toThrow(/serviceDid/);
   });
 
-  it('createHelixAuditSink records a KYA-OS caller as proof.verified at its level, then the decision (story F-2)', async () => {
-    const f = vi.fn(async () => new Response('{}', { status: 201 }));
-    const sink = createHelixAuditSink({ baseUrl: 'http://localhost:3680', apiKey: 'hak_test', serviceDid: 'did:web:svc', fetch: f as unknown as typeof fetch });
+  it('the trail\'s sink records a KYA-OS caller as proof.verified at its level, then the decision (story F-2)', async () => {
+    const { sink, reporter } = recordingSink();
     await sink({
       event: 'AUTHZ_GRANTED', result: 'allowed', timestamp: '2026-01-01T00:00:00.000Z', authMethod: 'kyaos',
       agentDid: 'did:key:z6Mkagent', level: 'L3', fresh: false, effectiveScopes: ['orders:read'],
     });
-    const bodies = f.mock.calls.map((call) => JSON.parse((call as unknown as [string, RequestInit])[1].body as string));
+    const bodies = reporter.events;
     expect(bodies.map((b) => b.eventType)).toEqual(['proof.verified', 'authorization.approved']);
     expect(bodies[0]).toMatchObject({ actor: { kind: 'pairwise_did', did: 'did:key:z6Mkagent' }, details: { verificationCode: 'KYAOS_PROOF_L3_CACHED' } });
     expect(bodies[1]).toMatchObject({ authorization: { source: 'delegation', decision: 'allowed' } });
   });
 
-  it('createHelixAuditSink carries the story C-C L3-minus and cnf diagnostic in the verification code, and a level refusal as its own reason', async () => {
-    const f = vi.fn(async () => new Response('{}', { status: 201 }));
-    const sink = createHelixAuditSink({ baseUrl: 'http://localhost:3680', apiKey: 'hak_test', serviceDid: 'did:web:svc', fetch: f as unknown as typeof fetch });
+  it('the trail\'s sink carries the story C-C L3-minus and cnf diagnostic in the verification code, and a level refusal as its own reason', async () => {
+    const { sink, reporter } = recordingSink();
     await sink({
       event: 'AUTHZ_DENIED', result: 'denied', timestamp: 't', authMethod: 'kyaos', agentDid: 'did:key:z6Mkagent', level: 'L3', fresh: true,
       proofAssurance: 'L3-minus', l3Minus: true, cnfDiagnostics: ['cnf_present_but_token_unfused'], requiredLevel: 'L3',
@@ -370,12 +366,12 @@ describe('audit', () => {
     });
     await sink({ event: 'AUTHZ_GRANTED', result: 'allowed', timestamp: 't', authMethod: 'kyaos', agentDid: 'did:key:z6Mkagent', level: 'L3', proofAssurance: 'L3', cnfDiagnostics: [], effectiveScopes: [] });
     await sink({ event: 'AUTHZ_GRANTED', result: 'allowed', timestamp: 't', authMethod: 'kyaos', agentDid: 'did:key:z6Mkagent', level: 'L3', proofAssurance: 'L3-minus', fresh: false, effectiveScopes: [] });
-    const bodies = f.mock.calls.map((call) => JSON.parse((call as unknown as [string, RequestInit])[1].body as string));
+    const bodies = reporter.events as unknown as Array<{ eventType: string; details: { verificationCode?: string } }>;
     expect(bodies.map((b) => b.eventType)).toEqual(['proof.verified', 'authorization.denied', 'proof.verified', 'authorization.approved', 'proof.verified', 'authorization.approved']);
-    expect(bodies[0].details.verificationCode).toBe('KYAOS_PROOF_L3_MINUS_CNF_UNFUSED');
+    expect(bodies[0]!.details.verificationCode).toBe('KYAOS_PROOF_L3_MINUS_CNF_UNFUSED');
     expect(bodies[1]).toMatchObject({ reason: { code: 'proof_level_insufficient' }, authorization: { source: 'delegation', decision: 'denied' } });
-    expect(bodies[2].details.verificationCode).toBe('KYAOS_PROOF_L3');
-    expect(bodies[4].details.verificationCode).toBe('KYAOS_PROOF_L3_MINUS_CACHED');
+    expect(bodies[2]!.details.verificationCode).toBe('KYAOS_PROOF_L3');
+    expect(bodies[4]!.details.verificationCode).toBe('KYAOS_PROOF_L3_MINUS_CACHED');
     // A-1's strict events hold no C-C member of their own.
     for (const body of bodies) for (const key of ['proofAssurance', 'l3Minus', 'cnfDiagnostics', 'requiredLevel']) expect(JSON.stringify(body)).not.toContain(key);
   });
