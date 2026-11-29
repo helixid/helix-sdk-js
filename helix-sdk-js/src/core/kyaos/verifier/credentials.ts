@@ -121,6 +121,46 @@ export interface ZcapCapability {
   invocationTarget: string;
   allowedAction: string[];
   caveats?: Caveat[];
+  /** The DID that issued the first link of the chain: the user who consented, or the agent that started a hand-off. */
+  onBehalfOf?: string;
+  /** What this link's issuer is: a `user` (no agent card) or an `agent` (it has one). */
+  issuerType?: LinkIssuerType;
+}
+
+/** What issued a link: a user (the consent step) or an agent (a hand-off, or a link under another). */
+export const LINK_ISSUER_TYPES = ['user', 'agent'] as const;
+export type LinkIssuerType = (typeof LINK_ISSUER_TYPES)[number];
+
+/**
+ * Every way a chain's links misstate who the chain acts on behalf of
+ * (Harish, 2026-11-28); empty when they agree with the chain itself. Each
+ * link Helix or the SDK issues carries `onBehalfOf` (the issuer of the first
+ * link) and `issuerType` (`user` for a consent, `agent` otherwise). Pure:
+ * what the first link's issuer really is (an agent with a card, or a user
+ * with none) is the verifier's to check. With `required`, a link that
+ * carries neither is a problem too; without it such a link is passed over.
+ */
+export function linkOriginProblems(chain: readonly DelegationCredential[], required = false): string[] {
+  const problems: string[] = [];
+  const first = chain[0];
+  chain.forEach((hop, index) => {
+    const { onBehalfOf, issuerType } = hop.credentialSubject;
+    if (onBehalfOf === undefined && issuerType === undefined) {
+      if (required) problems.push(`hop ${index}: names neither onBehalfOf nor issuerType`);
+      return;
+    }
+    if (onBehalfOf === undefined || issuerType === undefined) {
+      problems.push(`hop ${index}: carries ${onBehalfOf === undefined ? 'issuerType without onBehalfOf' : 'onBehalfOf without issuerType'}`);
+      return;
+    }
+    if (first !== undefined && onBehalfOf !== first.issuer) {
+      problems.push(`hop ${index}: onBehalfOf ${onBehalfOf} is not the first link's issuer ${first.issuer}`);
+    }
+    if (index > 0 && issuerType !== 'agent') {
+      problems.push(`hop ${index}: a link under another is issued by an agent, not a ${issuerType}`);
+    }
+  });
+  return problems;
 }
 
 /** One delegation hop: SPEC.md §6.10 (VC 2.0 + ZCAP-LD, Bitstring status, eddsa-jcs-2022). */

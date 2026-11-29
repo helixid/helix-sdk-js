@@ -144,6 +144,33 @@ describe.skipIf(!haveVerifierFixtures)('helixidMCPMiddleware over the shared fix
     expect(lookups).toEqual([]);
   });
 
+  it('by default refuses a chain whose links do not say who they act for, and passes one that does', async () => {
+    const did = (name: string): string => env.keys[name]!.did;
+    const cards = { [did('agent')]: env.cards['attested'] };
+    const [fixtureRoot, fixtureLeaf] = chain as Array<{ credentialStatus: never }>;
+    const call = { name: 'lookup_order', input: { orderId: 'ORD-1001' } };
+    // `requireLinkOrigin: undefined` is the gate's own default (the fixture helper turns it off for the shared chains).
+    const strict = helixidMCPMiddleware({ verifier: fixtureVerifier(service, { env, cards, requireLinkOrigin: undefined }), toolScopes: { lookup_order: ['read:orders'] } });
+    const bare = await strict({ ...call, _meta: await proofMeta(agentSigner, service, call, chain) }).catch((e: unknown) => e);
+    expect(bare).toMatchObject({ code: 'PROOF_INVALID' });
+    expect((bare as ProofError).reasons).toEqual(['link_origin_mismatch', 'link_origin_mismatch']);
+
+    const common = { invocationTarget: service, validUntil: '2026-12-01T00:00:00Z', proofCreated: '2026-05-01T00:00:00Z' };
+    const root = await kyaos.buildDelegationHop(
+      { ...common, invoker: did('parent'), parentCapability: service, allowedAction: ['read:orders', 'write:orders'], statusEntry: fixtureRoot!.credentialStatus, onBehalfOf: did('owner'), issuerType: 'user' },
+      fixtureSigner(env, 'owner'),
+    );
+    const leaf = await kyaos.buildDelegationHop(
+      { ...common, invoker: did('agent'), parentCapability: root.id, allowedAction: ['read:orders'], statusEntry: fixtureLeaf!.credentialStatus, onBehalfOf: did('owner'), issuerType: 'agent' },
+      fixtureSigner(env, 'parent'),
+    );
+    const caller = await strict.authorize({ ...call, _meta: await proofMeta(agentSigner, service, call, [root, leaf]) });
+    expect(caller).toMatchObject({ authMethod: 'kyaos', agentDid: did('agent'), level: 'L3', scopes: ['read:orders'] });
+    // Switched off, the gate reads the older chain as before.
+    const lenient = helixidMCPMiddleware({ verifier: fixtureVerifier(service, { env, cards, requireLinkOrigin: false }), toolScopes: { lookup_order: ['read:orders'] } });
+    await expect(lenient.authorize({ ...call, _meta: await proofMeta(agentSigner, service, call, chain) })).resolves.toMatchObject({ level: 'L3' });
+  });
+
   it('reports verifications through the hook and survives a hook that throws', async () => {
     const onReportError = vi.fn();
     const verifier = fixtureVerifier(service, { env, reportVerification: async () => { throw new Error('trail down'); }, onReportError });

@@ -98,6 +98,15 @@ export interface LocalVerifierOptions {
   fetch?: ResolverFetch | undefined;
   /** Development only: also read `http:` URLs on loopback hosts (a did:web on `127.0.0.1`, say). */
   allowLoopbackHttp?: boolean | undefined;
+  /**
+   * Every link of a carried chain must say who the chain acts on behalf of
+   * (`credentialSubject.onBehalfOf`, `issuerType`); default true. The first
+   * link's issuer is then checked against what it says: a user publishes no
+   * agent card; an agent that starts a hand-off must not be revoked and must
+   * hold every scope it hands on. False reads links without the fields as
+   * before (links made before 2026-11-28).
+   */
+  requireLinkOrigin?: boolean | undefined;
   /** A DID resolver of the host's own, in place of the built-in did:key / did:web one. */
   resolveDid?: kyaos.verifier.DidResolver | undefined;
   /**
@@ -307,6 +316,8 @@ export function createLocalVerifier(options: LocalVerifierOptions): LocalVerifie
     ...(options.maxClockSkewMs === undefined ? {} : { maxClockSkewMs: options.maxClockSkewMs }),
     ...(options.catalog === undefined ? {} : { catalog: options.catalog }),
     ...(options.allowOwnAuthority === false ? {} : { allowOwnAuthority: true }),
+    // On unless switched off: a link that left the fields out would skip the starting-agent check.
+    requireLinkOrigin: options.requireLinkOrigin !== false,
   };
 
   const verify = (input: kyaos.verifier.VerifierInput, overrides: Partial<kyaos.verifier.VerifierOptions> = {}): Promise<kyaos.verifier.VerifierResult> =>

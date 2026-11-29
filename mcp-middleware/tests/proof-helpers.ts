@@ -86,6 +86,8 @@ export function fixtureVerifier(serviceDid: string, options: FixtureVerifierOpti
     resolveDid,
     fetchStatusList,
     reportVerification: () => undefined,
+    // The shared fixture chains were written before links named who they act for; the tests of that rule turn it on.
+    requireLinkOrigin: false,
     ...rest,
   });
 }
