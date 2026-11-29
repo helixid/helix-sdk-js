@@ -31,3 +31,37 @@ checks it.
   (and so in `helixMcpGate`). A chain whose links name neither field is
   refused with `link_origin_mismatch`. Pass `requireLinkOrigin: false` to
   read chains made before this version.
+
+Consent is one grant, and one call runs the loop.
+
+`@helixid/sdk-js`
+
+- **`kyaos.consent.callWithConsent(call, options)`.** One tool call on a
+  user's behalf with the consent loop inside: it carries the grant it holds,
+  checks the service's signature on a `needs_authorization` answer, reads a
+  grant the user already gave back from Helix (after a restart nothing was
+  kept in a file), or hands the app the link and waits for the user, then
+  sends the call again. `waitForUser: false` returns
+  `authorization_required` and the next call picks the grant up.
+- **`kyaos.consent.ConsentGrants`.** The grants an agent holds, in memory,
+  per user and service.
+- **`kyaos.consent.findConsentGrants`.** `POST /v1/consent/grants`, signed by
+  the agent (`CONSENT_LOOKUP_TYP`): the live grants a user gave it.
+- **Breaking: renewal is removed.** A grant is valid as long as the user
+  chose on the consent page and is never renewed. Gone:
+  `renewConsentHop`, `renewBefore`, `ConsentHopKeeper`,
+  `CONSENT_RENEWAL_TYP`, `DEFAULT_RENEW_MARGIN_SECONDS`, the reasons
+  `step_up_required`, `consent_window_ended`, `consent_withdrawn` and
+  `consent_renewal_refused`, `hopLifetimeSeconds` on
+  `createConsentRequest`, `windowUntil` on `ConsentResult` and
+  `ApprovedConsent`, and `withdrawn` on `WithdrawnConsent`. `consentId` is
+  the grant's id.
+- `verifyConsentHop` refuses a grant that says it acts for someone other
+  than the user who signed it.
+
+`@helixid/mcp-middleware`
+
+- **Breaking: `hopLifetimeSeconds` is removed** from `createHelixConsent`.
+  `windowSeconds` is the longest the user may allow; the user chooses that
+  or less on the consent page. The order-management sample no longer reads
+  `KYAOS_CONSENT_HOP_LIFETIME_SECONDS`.

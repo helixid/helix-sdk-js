@@ -5,13 +5,12 @@ import { consentRetryAuthorizer, createHelixConsent, type ChallengeInput, type L
 import type { kyaos } from '@helixid/sdk-js';
 
 /** The variables `readConsentSettings` reads (story L3-H). */
-export const CONSENT_VARIABLES = ['KYAOS_HELIX_CONSENT_URL', 'KYAOS_CONSENT_WINDOW_SECONDS', 'KYAOS_CONSENT_HOP_LIFETIME_SECONDS', 'KYAOS_CONSENT_USER', 'KYAOS_CONSENT_SERVICE_NAME'] as const;
+export const CONSENT_VARIABLES = ['KYAOS_HELIX_CONSENT_URL', 'KYAOS_CONSENT_WINDOW_SECONDS', 'KYAOS_CONSENT_USER', 'KYAOS_CONSENT_SERVICE_NAME'] as const;
 
 export interface ConsentSettings {
   /** Helix's API base URL: the consent page and the consent API. */
   helixUrl: string;
   windowSeconds: number;
-  hopLifetimeSeconds?: number;
   /** The service user for callers without an OAuth subject: a one-user demo only. */
   demoUser?: string;
   serviceName?: string;
@@ -28,9 +27,9 @@ function seconds(env: Readonly<Record<string, string | undefined>>, name: string
 /**
  * Story L3-H from the environment: `KYAOS_HELIX_CONSENT_URL` (Helix's API
  * base) turns the challenge's consent page into Helix's, where the user's own
- * did:key signs the root hop; `KYAOS_CONSENT_WINDOW_SECONDS` (default one
- * day), `KYAOS_CONSENT_HOP_LIFETIME_SECONDS` (each hop's life, renewed by the
- * agent without a click), `KYAOS_CONSENT_USER` (the service user when the
+ * did:key signs the grant; `KYAOS_CONSENT_WINDOW_SECONDS` (the longest the
+ * user may allow, default one day; the user chooses this or less on the
+ * page), `KYAOS_CONSENT_USER` (the service user when the
  * caller carries no OAuth subject: a one-user demo) and
  * `KYAOS_CONSENT_SERVICE_NAME` (the page's branding). Undefined when the URL
  * is unset; throws on anything malformed, or on another variable set without it.
@@ -50,13 +49,11 @@ export function readConsentSettings(env: Readonly<Record<string, string | undefi
   }
   if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('KYAOS_HELIX_CONSENT_URL must be http(s)');
   const windowSeconds = seconds(env, 'KYAOS_CONSENT_WINDOW_SECONDS') ?? 86_400;
-  const hopLifetimeSeconds = seconds(env, 'KYAOS_CONSENT_HOP_LIFETIME_SECONDS');
   const demoUser = env['KYAOS_CONSENT_USER']?.trim();
   const serviceName = env['KYAOS_CONSENT_SERVICE_NAME']?.trim();
   return {
     helixUrl: helixUrl.replace(/\/+$/, ''),
     windowSeconds,
-    ...(hopLifetimeSeconds === undefined ? {} : { hopLifetimeSeconds }),
     ...(demoUser ? { demoUser } : {}),
     ...(serviceName ? { serviceName } : {}),
   };
@@ -74,7 +71,6 @@ export function consentFromSettings(
     serviceDid,
     signer,
     windowSeconds: settings.windowSeconds,
-    ...(settings.hopLifetimeSeconds === undefined ? {} : { hopLifetimeSeconds: settings.hopLifetimeSeconds }),
     ...(settings.serviceName === undefined ? {} : { display: { serviceName: settings.serviceName } }),
     serviceUserOf: (input: ChallengeInput) => input.oauthSubject ?? settings.demoUser,
   });
@@ -90,5 +86,5 @@ export function consentFromSettings(
 
 export function describeConsent(settings: ConsentSettings | undefined): string {
   if (settings === undefined) return 'off (set KYAOS_HELIX_CONSENT_URL)';
-  return `Helix ${settings.helixUrl}, window ${settings.windowSeconds} s${settings.hopLifetimeSeconds === undefined ? '' : `, hops ${settings.hopLifetimeSeconds} s`}${settings.demoUser === undefined ? '' : `, demo user ${settings.demoUser}`}`;
+  return `Helix ${settings.helixUrl}, window ${settings.windowSeconds} s${settings.demoUser === undefined ? '' : `, demo user ${settings.demoUser}`}`;
 }

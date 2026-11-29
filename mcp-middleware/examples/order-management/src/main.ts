@@ -139,8 +139,8 @@ import { describeWellKnown, wellKnownFromEnv, type WellKnownFromEnv } from './we
  *                         Helix's, where the user's own did:key signs the root hop; a retry's credential is
  *                         verified in full by the local verifier. Needs SERVICE_DID and SERVICE_SIGNING_KEY
  *                         (the consent request is signed by this service). Optional:
- *     KYAOS_CONSENT_WINDOW_SECONDS        the consented window (default 86400)
- *     KYAOS_CONSENT_HOP_LIFETIME_SECONDS  each hop's lifetime inside it, renewed by the agent without a click
+ *     KYAOS_CONSENT_WINDOW_SECONDS        the longest the user may allow (default 86400); the user chooses
+ *                                         this or less on the page, and the grant is never renewed
  *     KYAOS_CONSENT_USER                  the service user for callers without an OAuth subject (one-user demo)
  *     KYAOS_CONSENT_SERVICE_NAME          the consent page's branding
  *   AUDIT_LOG_FILE        append every audit event as one JSON line to this file, next to (or instead

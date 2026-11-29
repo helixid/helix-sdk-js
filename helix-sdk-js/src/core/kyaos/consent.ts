@@ -11,60 +11,57 @@
 // limitations under the License.
 
 /**
- * The consent flow of KYA-OS story L3-H, both sides, over Helix's consent
- * API. The root of an agent's chain is signed by the user's own did:key on
- * the Helix-hosted consent page; neither the service nor the SDK ever holds
- * a key able to sign as the user.
+ * User consent, both sides, over Helix's consent API. The first link of an
+ * agent's chain (the grant) is signed by the user's own did:key on the
+ * Helix-hosted consent page, for as long as the user chose there; neither
+ * the service nor the SDK ever holds a key able to sign as the user.
  *
  * Service side (the middleware uses these):
- * - {@link createConsentRequest}: submits the unsigned root
- *   DelegationCredential for one of the service's users in a request the
- *   service signs (`helix-consent-request+jwt`); answers the consent page
- *   URL, the `authorizationUrl` of the signed `needs_authorization`
- *   challenge (story L3-E).
+ * - {@link createConsentRequest}: submits the unsigned grant for one of the
+ *   service's users in a request the service signs
+ *   (`helix-consent-request+jwt`); answers the consent page URL, the
+ *   `authorizationUrl` of the signed `needs_authorization` challenge.
  * - {@link withdrawConsent}: the user withdrew in the service's settings;
- *   Helix revokes the hops under the user's key.
+ *   Helix revokes the grant under the user's key.
  *
  * Agent side:
- * - {@link awaitConsentHop}: once the user approved, the signed root hop, read
- *   from the consent request the (verified) `authorizationUrl` names, and
- *   checked by {@link verifyConsentHop}: its issuer is a did:key whose
- *   signature verifies from the DID alone, it delegates to this agent at this
- *   service, it is a root.
- * - {@link ConsentHopKeeper}: stores the hop as the root of the agent's chain
- *   (CredentialStore, story F-1) and renews it before it expires
- *   ({@link renewBefore}), inside the consented window, without a click
- *   (`helix-consent-renewal+jwt`, signed by the agent's own key). A renewal
- *   asking for more than was consented is `step_up_required`.
+ * - {@link callWithConsent}: the whole loop in one call. It sends the tool
+ *   call with the grant it holds; when the service asks for the user's
+ *   consent it checks the service's signature on that answer, reads back a
+ *   grant the user already gave (after a restart nothing was kept in a
+ *   file), or hands the app the link and waits for the user, then sends the
+ *   call again. Grants are kept in memory per user and service
+ *   ({@link ConsentGrants}). A grant is never renewed: when it ends, or the
+ *   user withdraws it, the user is asked again.
+ * - The steps on their own: {@link awaitConsentHop} (the grant once the user
+ *   approved, checked by {@link verifyConsentHop}) and
+ *   {@link findConsentGrants} (the live grants Helix holds for this agent).
  *
- * Self-custody invariant (rule 7): every request carries a JWS, never key
- * material; signing goes through the Signer.
+ * Every request carries a JWS, never key material; signing goes through the
+ * Signer.
  */
 
 import { ConsentFlowError } from '../HelixError.js';
-import type { CredentialStore, StoredCredential } from '../credential-store.js';
+import type { IDidResolver } from '../../resolver/IDidResolver.js';
+import type { StoredCredential } from '../credential-store.js';
 import { signJws, type DidResolver } from './jws.js';
+import { handleNeedsAuthorization, isNeedsAuthorization, type ToolCallParams } from './needs-authorization.js';
+import { withRequestProof, type ProofRequest } from './request-proof.js';
 import type { Signer } from './signer.js';
-import { evaluateDelegationChain, invokerOf, isDelegationHop } from './verifier/credentials.js';
+import { evaluateDelegationChain, invokerOf, isDelegationHop, linkOriginProblems, type SignedDelegationHop } from './verifier/credentials.js';
 import { verifyDataIntegrity } from './verifier/data-integrity.js';
 import { didKeyDocument } from './verifier/resolve.js';
 
 export const CONSENT_REQUEST_TYP = 'helix-consent-request+jwt';
-export const CONSENT_RENEWAL_TYP = 'helix-consent-renewal+jwt';
+export const CONSENT_LOOKUP_TYP = 'helix-consent-lookup+jwt';
 export const CONSENT_WITHDRAWAL_TYP = 'helix-consent-withdrawal+jwt';
-
-/** Renew a hop this long before its `validUntil` by default. */
-export const DEFAULT_RENEW_MARGIN_SECONDS = 60;
 
 export const ConsentReasons = {
   REQUEST_REFUSED: 'consent_request_refused',
   HOP_INVALID: 'consent_hop_invalid',
   NOT_APPROVED: 'consent_not_approved',
   TIMEOUT: 'consent_timeout',
-  STEP_UP_REQUIRED: 'step_up_required',
-  WINDOW_ENDED: 'consent_window_ended',
-  WITHDRAWN: 'consent_withdrawn',
-  RENEWAL_REFUSED: 'consent_renewal_refused',
+  LOOKUP_REFUSED: 'consent_lookup_refused',
   WITHDRAWAL_REFUSED: 'consent_withdrawal_refused',
   URL_INVALID: 'consent_url_invalid',
   /** Helix could not be reached (the request never got an answer). */
@@ -78,7 +75,7 @@ export type ConsentFetch = (url: string, init?: { method?: string; headers?: Rec
   json(): Promise<unknown>;
 }>;
 
-/** A root DelegationCredential with its proof, as the consent page signs it. */
+/** A grant: the first link of a chain with its proof, as the consent page signs it with the user's key. */
 export type ConsentHop = StoredCredential & {
   issuer: string;
   validUntil: string;
@@ -89,12 +86,12 @@ export interface UnsignedRootGrantInput {
   agentDid: string;
   serviceDid: string;
   scopes: readonly string[];
-  /** The end of the consented window. */
+  /** The longest the user may allow; the user chooses this or less on the consent page. */
   validUntil: Date | string;
   caveats?: ReadonlyArray<Record<string, unknown>> | undefined;
 }
 
-/** The unsigned root DelegationCredential a service fills from its catalog (SPEC.md §6.10; L3-H point 2). */
+/** The unsigned grant a service fills from its catalog (SPEC.md §6.10). */
 export function unsignedRootGrant(input: UnsignedRootGrantInput): Record<string, unknown> {
   return {
     validUntil: typeof input.validUntil === 'string' ? input.validUntil : input.validUntil.toISOString(),
@@ -151,8 +148,6 @@ export interface CreateConsentRequestOptions {
   /** The service's own id for its user (Helix keeps only a digest of it with the service DID). */
   serviceUserId: string;
   grant: Record<string, unknown>;
-  /** Each hop's lifetime inside the window; omitted, one hop covers the window. */
-  hopLifetimeSeconds?: number | undefined;
   display?: { serviceName?: string; agentName?: string; logoUrl?: string } | undefined;
   /** Where the page sends the user back, with `consent=approved|denied&request=<id>`. */
   returnUrl?: string | undefined;
@@ -175,7 +170,6 @@ export async function createConsentRequest(options: CreateConsentRequestOptions)
   const body: Record<string, unknown> = {
     serviceUserId: options.serviceUserId,
     grant: options.grant,
-    ...(options.hopLifetimeSeconds === undefined ? {} : { hopLifetimeSeconds: options.hopLifetimeSeconds }),
     ...(options.display === undefined ? {} : { display: options.display }),
     ...(options.returnUrl === undefined ? {} : { returnUrl: options.returnUrl }),
   };
@@ -198,13 +192,14 @@ export interface WithdrawConsentOptions {
 }
 
 export interface WithdrawnConsent {
+  /** The grant withdrawn. */
   consentId: string;
-  withdrawn: string[];
   userDid: string;
+  /** Every credential revoked: the grant and each link under it. */
   revoked: string[];
 }
 
-/** Service side: `POST /v1/consent/withdrawals`. Helix revokes every live hop of the consent under the user's key. */
+/** Service side: `POST /v1/consent/withdrawals`. Helix revokes the grant `consentId` names under the user's key. */
 export async function withdrawConsent(options: WithdrawConsentOptions): Promise<WithdrawnConsent> {
   const audience = `${trimSlash(options.helixUrl)}/v1/consent/withdrawals`;
   const request = await signedRequest({ consentId: options.consentId }, options.signer, CONSENT_WITHDRAWAL_TYP, audience, options.now ?? Date.now());
@@ -241,9 +236,9 @@ export interface ConsentResult {
   id: string;
   status: 'pending' | 'approved' | 'denied' | 'expired';
   expiresAt: number;
+  /** The grant's id, once approved: what a withdrawal names. */
   consentId?: string;
   hop?: unknown;
-  windowUntil?: number;
 }
 
 /** `GET /v1/consent/requests/:id` for the request `authorizationUrl` names. */
@@ -265,10 +260,11 @@ export interface VerifyConsentHopOptions {
 const didKeyOnly: DidResolver = async (did) => (did.startsWith('did:key:') ? didKeyDocument(did) : undefined);
 
 /**
- * The root hop the consent page signed, checked before the agent stores or
- * carries it: a §6.10 hop whose issuer is a did:key and whose proof verifies
+ * The grant the consent page signed, checked before the agent keeps or
+ * carries it: a §6.10 link whose issuer is a did:key and whose proof verifies
  * from that DID alone (no lookup, no hosting), delegating to `agentDid` at
- * `serviceDid` as a root, not yet expired. Throws ConsentFlowError.
+ * `serviceDid` as a first link, not yet expired, and (where it says who it
+ * acts for) on behalf of the user who signed it. Throws ConsentFlowError.
  */
 export async function verifyConsentHop(value: unknown, options: VerifyConsentHopOptions): Promise<ConsentHop> {
   const invalid = (message: string): never => {
@@ -281,6 +277,10 @@ export async function verifyConsentHop(value: unknown, options: VerifyConsentHop
   if (hop.credentialSubject.invocationTarget !== options.serviceDid) invalid(`the hop targets ${hop.credentialSubject.invocationTarget}, not ${options.serviceDid}`);
   const evaluation = evaluateDelegationChain([hop], { now: options.now ?? Date.now(), resource: options.serviceDid });
   if (!evaluation.ok) invalid(`the hop is not a valid root: ${evaluation.reasons.join(', ')}`);
+  const origin = linkOriginProblems([hop as unknown as SignedDelegationHop]);
+  if (origin.length > 0) invalid(`the hop does not say who it acts for: ${origin.join('; ')}`);
+  const issuerType = hop.credentialSubject['issuerType'];
+  if (issuerType !== undefined && issuerType !== 'user') invalid(`a grant is issued by a user, not by ${String(issuerType)}`);
   const proof = await verifyDataIntegrity(hop as unknown as Record<string, unknown>, didKeyOnly);
   if (!proof.ok) invalid(`the user's signature does not verify: ${proof.reason}`);
   if (Date.parse(hop.validUntil) <= (options.now ?? Date.now())) invalid('the hop has expired');
@@ -297,11 +297,10 @@ export interface AwaitConsentHopOptions extends VerifyConsentHopOptions {
 }
 
 export interface ApprovedConsent {
+  /** The grant's id: what a withdrawal names. */
   consentId: string;
   hop: ConsentHop;
-  /** The end of the consented window, Unix seconds. */
-  windowUntil: number;
-  /** Helix's API base URL, for renewals. */
+  /** Helix's API base URL. */
   helixUrl: string;
 }
 
@@ -320,7 +319,7 @@ export async function awaitConsentHop(authorizationUrl: string, options: AwaitCo
     const result = await fetchConsentResult(authorizationUrl, fetch);
     if (result.status === 'approved' && result.hop !== undefined && result.consentId !== undefined) {
       const hop = await verifyConsentHop(result.hop, options);
-      return { consentId: result.consentId, hop, windowUntil: result.windowUntil ?? Math.floor(Date.parse(hop.validUntil) / 1000), helixUrl: helixUrlOf(authorizationUrl) };
+      return { consentId: result.consentId, hop, helixUrl: helixUrlOf(authorizationUrl) };
     }
     if (result.status === 'denied' || result.status === 'expired') {
       throw new ConsentFlowError(ConsentReasons.NOT_APPROVED, `the consent request is ${result.status}`, 403);
@@ -330,116 +329,280 @@ export async function awaitConsentHop(authorizationUrl: string, options: AwaitCo
   }
 }
 
-export interface RenewConsentHopOptions {
-  helixUrl: string;
-  consentId: string;
-  /** The agent's Signer: only the agent the consent names may renew. */
+export interface FindConsentGrantsOptions extends VerifyConsentHopOptions {
+  /** The agent's Signer: only grants given to the signing agent are returned. `agentDid` must be its DID. */
   signer: Signer;
-  /** A narrower set of scopes; wider is `step_up_required`. */
-  allowedAction?: readonly string[] | undefined;
-  serviceDid: string;
+  /**
+   * The consent page URL of a challenge the service just answered with: the
+   * grants that already cover what that request asks, for that user. Helix's
+   * address is read from it.
+   */
+  authorizationUrl?: string | undefined;
+  /** Without `authorizationUrl`: Helix's API base URL, and the service's own id for the user. */
+  helixUrl?: string | undefined;
+  serviceUserId?: string | undefined;
   fetch?: ConsentFetch | undefined;
-  now?: number | undefined;
-}
-
-/** Agent side: `POST /v1/consent/renewals`. The fresh hop is checked like the first. */
-export async function renewConsentHop(options: RenewConsentHopOptions): Promise<{ hop: ConsentHop; windowUntil: number }> {
-  const audience = `${trimSlash(options.helixUrl)}/v1/consent/renewals`;
-  const body = { consentId: options.consentId, ...(options.allowedAction === undefined ? {} : { allowedAction: [...options.allowedAction] }) };
-  const request = await signedRequest(body, options.signer, CONSENT_RENEWAL_TYP, audience, options.now ?? Date.now());
-  const response = await post(options.fetch ?? defaultFetch, audience, request);
-  if (!response.ok) {
-    const code = (response.body as HelixErrorBody | undefined)?.error?.code;
-    const reason =
-      code === 'CONSENT_STEP_UP_REQUIRED'
-        ? ConsentReasons.STEP_UP_REQUIRED
-        : code === 'CONSENT_WINDOW_ENDED'
-          ? ConsentReasons.WINDOW_ENDED
-          : code === 'CONSENT_WITHDRAWN'
-            ? ConsentReasons.WITHDRAWN
-            : ConsentReasons.RENEWAL_REFUSED;
-    throw refusal(reason, 'Helix refused the renewal', response.status, response.body);
-  }
-  const renewed = response.body as { hop?: unknown; windowUntil?: number };
-  const hop = await verifyConsentHop(renewed.hop, { agentDid: options.signer.did, serviceDid: options.serviceDid, ...(options.now === undefined ? {} : { now: options.now }) });
-  return { hop, windowUntil: renewed.windowUntil ?? Math.floor(Date.parse(hop.validUntil) / 1000) };
 }
 
 /**
- * When to renew a hop that is valid until `validUntil`: `marginSeconds`
- * before it ends (never before now). Milliseconds since the epoch.
+ * Agent side: `POST /v1/consent/grants`. The live grants a user gave this
+ * agent at `serviceDid`, newest first, each checked like a new one
+ * ({@link verifyConsentHop}); one that does not pass is left out. This is how
+ * an agent gets its grant back after a restart: nothing is kept in a file.
  */
-export function renewBefore(validUntil: string | Date, marginSeconds: number = DEFAULT_RENEW_MARGIN_SECONDS, now: number = Date.now()): number {
-  const until = typeof validUntil === 'string' ? Date.parse(validUntil) : validUntil.getTime();
-  if (Number.isNaN(until)) throw new ConsentFlowError(ConsentReasons.HOP_INVALID, 'validUntil is not a date-time');
-  return Math.max(now, until - marginSeconds * 1000);
+export async function findConsentGrants(options: FindConsentGrantsOptions): Promise<ConsentHop[]> {
+  const now = options.now ?? Date.now();
+  let base: string;
+  let body: Record<string, unknown>;
+  if (options.authorizationUrl !== undefined) {
+    const result = consentResultUrl(options.authorizationUrl);
+    const at = result.indexOf('/v1/consent/requests/');
+    base = result.slice(0, at);
+    body = { requestId: decodeURIComponent(result.slice(at + '/v1/consent/requests/'.length)) };
+  } else {
+    if (options.helixUrl === undefined || options.serviceUserId === undefined) {
+      throw new ConsentFlowError(ConsentReasons.LOOKUP_REFUSED, 'findConsentGrants needs authorizationUrl, or helixUrl and serviceUserId');
+    }
+    base = trimSlash(options.helixUrl);
+    body = { serviceDid: options.serviceDid, serviceUserId: options.serviceUserId };
+  }
+  const audience = `${base}/v1/consent/grants`;
+  const request = await signedRequest(body, options.signer, CONSENT_LOOKUP_TYP, audience, now);
+  const response = await post(options.fetch ?? defaultFetch, audience, request);
+  if (!response.ok) throw refusal(ConsentReasons.LOOKUP_REFUSED, 'Helix refused the grant lookup', response.status, response.body);
+  const found = (response.body as { grants?: unknown } | undefined)?.grants;
+  const grants: ConsentHop[] = [];
+  for (const candidate of Array.isArray(found) ? found : []) {
+    try {
+      grants.push(await verifyConsentHop(candidate, { agentDid: options.agentDid, serviceDid: options.serviceDid, now }));
+    } catch {
+      // Not a grant this agent can carry here: left out, as if Helix had not returned it.
+    }
+  }
+  return grants;
 }
 
-export interface ConsentHopKeeperOptions {
-  store: CredentialStore;
-  signer: Signer;
+/** What the user is asked to open, from a challenge whose signature was checked. */
+export interface ConsentPrompt {
+  /** The Helix consent page for this request. */
+  authorizationUrl: string;
+  scopes: string[];
+  /** Unix seconds: when the service stops waiting for this request. */
+  expiresAt: number;
+  /** The service's own words for the request. */
+  message: string;
+}
+
+/** Which user's grants, at which service. `user` is the app's own name for the user; omitted, the one user of a single-user agent. */
+export interface ConsentGrantKey {
   serviceDid: string;
-  consent: ApprovedConsent;
-  marginSeconds?: number | undefined;
+  user?: string | undefined;
+}
+
+/**
+ * The grants an agent holds, in memory, per user and service. Nothing is
+ * written anywhere: after a restart {@link callWithConsent} reads a grant
+ * back from Helix the first time a service asks for one. A grant past its
+ * `validUntil` is forgotten.
+ */
+export class ConsentGrants {
+  readonly #grants = new Map<string, ConsentHop>();
+  readonly #pending = new Map<string, ConsentPrompt>();
+  readonly #clock: () => number;
+
+  constructor(options: { clock?: (() => number) | undefined } = {}) {
+    this.#clock = options.clock ?? Date.now;
+  }
+
+  static #key(key: ConsentGrantKey): string {
+    return JSON.stringify([key.serviceDid, key.user ?? '']);
+  }
+
+  /** The grant held for this user at this service, while it is still valid. */
+  get(key: ConsentGrantKey): ConsentHop | undefined {
+    const id = ConsentGrants.#key(key);
+    const grant = this.#grants.get(id);
+    if (grant !== undefined && Date.parse(grant.validUntil) <= this.#clock()) this.#grants.delete(id);
+    return this.#grants.get(id);
+  }
+
+  /** Keeps `grant` for this user at this service; a request the user was still deciding on is closed. */
+  put(key: ConsentGrantKey, grant: ConsentHop): void {
+    const id = ConsentGrants.#key(key);
+    this.#grants.set(id, grant);
+    this.#pending.delete(id);
+  }
+
+  /** Forgets the grant (the service refused it, or the user withdrew). */
+  drop(key: ConsentGrantKey): void {
+    this.#grants.delete(ConsentGrants.#key(key));
+  }
+
+  /** The link the user was given and has not answered yet, until the service stops waiting for it. */
+  pending(key: ConsentGrantKey): ConsentPrompt | undefined {
+    const id = ConsentGrants.#key(key);
+    const prompt = this.#pending.get(id);
+    if (prompt !== undefined && prompt.expiresAt * 1000 <= this.#clock()) this.#pending.delete(id);
+    return this.#pending.get(id);
+  }
+
+  /** Remembers the link the user was given, or (undefined) forgets it. */
+  setPending(key: ConsentGrantKey, prompt: ConsentPrompt | undefined): void {
+    const id = ConsentGrants.#key(key);
+    if (prompt === undefined) this.#pending.delete(id);
+    else this.#pending.set(id, prompt);
+  }
+}
+
+export interface CallWithConsentOptions {
+  /** The agent's Signer. */
+  signer: Signer;
+  /** The service's DID: the audience of every proof, and the signer of its answers. */
+  serviceDid: string;
+  /**
+   * Sends one signed `tools/call` and resolves the JSON-RPC `result`. It
+   * throws when the service refuses the call; an error with `status` (or
+   * `httpStatus`) 401 or 403 is read as "the service refused the grant".
+   */
+  send: (request: ProofRequest) => Promise<unknown>;
+  /** Resolves the service's DID document, to check its signature on a consent challenge. */
+  resolveDid: DidResolver | IDidResolver;
+  /** Where the grants are kept; one per agent process. Default: a store kept for this Signer. */
+  grants?: ConsentGrants | undefined;
+  /** The app's own name for the user the agent acts for; omitted, the one user of a single-user agent. */
+  user?: string | undefined;
+  /** Called with the link the user must open, once, when the service asks for consent and Helix holds no grant. */
+  onAuthorizationRequired?: ((prompt: ConsentPrompt) => void | Promise<void>) | undefined;
+  /**
+   * Wait for the user to decide (default true), then send the call again.
+   * False returns `authorization_required` at once: the next call for the
+   * same user and service picks the grant up once the user approved.
+   */
+  waitForUser?: boolean | undefined;
+  /** How long to wait for the user; default 300,000 ms. */
+  timeoutMs?: number | undefined;
+  intervalMs?: number | undefined;
   fetch?: ConsentFetch | undefined;
+  sleep?: ((ms: number) => Promise<void>) | undefined;
   clock?: (() => number) | undefined;
 }
 
+export type CallWithConsentResult =
+  | { status: 'ok'; /** The JSON-RPC result of the call. */ response: unknown; /** The grant the call carried, when it carried one. */ grant?: ConsentHop }
+  | ({ status: 'authorization_required' } & ConsentPrompt);
+
+const defaultGrants = new WeakMap<Signer, ConsentGrants>();
+
+function grantsOf(options: CallWithConsentOptions): ConsentGrants {
+  if (options.grants !== undefined) return options.grants;
+  let grants = defaultGrants.get(options.signer);
+  if (grants === undefined) {
+    grants = new ConsentGrants({ clock: options.clock });
+    defaultGrants.set(options.signer, grants);
+  }
+  return grants;
+}
+
+const isRefusal = (error: unknown): boolean => {
+  const status = (error as { status?: unknown; httpStatus?: unknown } | undefined)?.status ?? (error as { httpStatus?: unknown } | undefined)?.httpStatus;
+  return status === 401 || status === 403;
+};
+
 /**
- * Keeps an agent's consent hop for one service: stores the root hop in the
- * CredentialStore (where `presentChain({invocationTarget})` finds it), and
- * renews it when {@link renewBefore} says so, as long as the consented window
- * allows. `chain()` is what a request carries.
+ * One tool call on a user's behalf, with the consent loop inside.
+ *
+ * 1. The call is sent with a request proof and the grant held for this user
+ *    at this service, when there is one. A grant the service refuses is
+ *    forgotten and the call is sent once more without it.
+ * 2. When the service answers `needs_authorization`, its signature on that
+ *    answer is checked first. Then Helix is asked for a grant the user
+ *    already gave that covers the request (a restart loses nothing).
+ * 3. With none, `onAuthorizationRequired` gets the link. By default the call
+ *    waits for the user and sends the call again with the new grant;
+ *    `waitForUser: false` returns `authorization_required` instead, and the
+ *    next call picks the grant up.
+ *
+ * Throws ConsentFlowError when the user declined or did not decide in time,
+ * and what `send` throws when the service refuses the call itself.
  */
-export class ConsentHopKeeper {
-  readonly #options: ConsentHopKeeperOptions;
-  readonly #clock: () => number;
-  #hop: ConsentHop;
-
-  constructor(options: ConsentHopKeeperOptions) {
-    this.#options = options;
-    this.#clock = options.clock ?? Date.now;
-    this.#hop = options.consent.hop;
-    options.store.addHop(this.#hop);
-  }
-
-  get hop(): ConsentHop {
-    return this.#hop;
-  }
-
-  get consentId(): string {
-    return this.#options.consent.consentId;
-  }
-
-  /** The current hop, renewed first when it is due and the window still allows it. */
-  async current(): Promise<ConsentHop> {
-    const now = this.#clock();
-    const windowEnd = this.#options.consent.windowUntil * 1000;
-    if (now >= renewBefore(this.#hop.validUntil, this.#options.marginSeconds, now) && now < windowEnd && Date.parse(this.#hop.validUntil) < windowEnd) {
-      await this.renew();
-    }
-    return this.#hop;
-  }
-
-  /** Renews now: the new hop replaces the old one in the store. */
-  async renew(allowedAction?: readonly string[]): Promise<ConsentHop> {
-    const renewed = await renewConsentHop({
-      helixUrl: this.#options.consent.helixUrl,
-      consentId: this.#options.consent.consentId,
-      signer: this.#options.signer,
-      serviceDid: this.#options.serviceDid,
-      ...(allowedAction === undefined ? {} : { allowedAction }),
-      ...(this.#options.fetch === undefined ? {} : { fetch: this.#options.fetch }),
-      now: this.#clock(),
+export async function callWithConsent(call: ToolCallParams, options: CallWithConsentOptions): Promise<CallWithConsentResult> {
+  const grants = grantsOf(options);
+  const key: ConsentGrantKey = { serviceDid: options.serviceDid, ...(options.user === undefined ? {} : { user: options.user }) };
+  const now = (): number => (options.clock ?? Date.now)();
+  const agentDid = options.signer.did;
+  const verifyOptions = { agentDid, serviceDid: options.serviceDid };
+  const signed = (grant: ConsentHop | undefined): Promise<ProofRequest> =>
+    withRequestProof({ method: 'tools/call', params: call as unknown as Record<string, unknown> }, options.signer, {
+      audience: options.serviceDid,
+      now: now(),
+      ...(grant === undefined ? {} : { chain: [grant] }),
     });
-    this.#options.store.removeHop(this.#hop.id);
-    this.#options.store.addHop(renewed.hop);
-    this.#hop = renewed.hop;
-    return renewed.hop;
+  const attempt = async (grant: ConsentHop | undefined): Promise<{ request: ProofRequest; response: unknown }> => {
+    const request = await signed(grant);
+    return { request, response: await options.send(request) };
+  };
+  const done = (response: unknown, grant: ConsentHop | undefined): CallWithConsentResult => ({ status: 'ok', response, ...(grant === undefined ? {} : { grant }) });
+  const waiting = (prompt: ConsentPrompt): CallWithConsentResult => ({ status: 'authorization_required', ...prompt });
+  /** Sends the call with a grant just obtained; the service has no reason left to ask. */
+  const sendWith = async (grant: ConsentHop): Promise<CallWithConsentResult> => {
+    grants.put(key, grant);
+    return done((await attempt(grant)).response, grant);
+  };
+
+  let held = grants.get(key);
+  if (held === undefined) {
+    // The user was handed a link earlier: has it been answered?
+    const pending = grants.pending(key);
+    if (pending !== undefined) {
+      const result = await fetchConsentResult(pending.authorizationUrl, options.fetch ?? defaultFetch).catch(() => undefined);
+      if (result?.status === 'approved' && result.hop !== undefined) {
+        held = await verifyConsentHop(result.hop, { ...verifyOptions, now: now() });
+        grants.put(key, held);
+      } else if (result === undefined || result.status !== 'pending') {
+        grants.setPending(key, undefined);
+      } else {
+        // Still deciding: the same link, and the service is not asked again.
+        return waiting(pending);
+      }
+    }
   }
 
-  /** The chain to carry at this service, root first: here, the one root hop. */
-  async chain(): Promise<ConsentHop[]> {
-    return [await this.current()];
+  let sent: { request: ProofRequest; response: unknown };
+  try {
+    sent = await attempt(held);
+  } catch (error) {
+    if (held === undefined || !isRefusal(error)) throw error;
+    // The grant ended early (withdrawn, or the service's clock is ahead): forget it and ask as if there were none.
+    grants.drop(key);
+    held = undefined;
+    sent = await attempt(undefined);
   }
+  if (!isNeedsAuthorization(sent.response)) return done(sent.response, held);
+
+  // The service's signature over the challenge, checked before its link is trusted or shown.
+  const { challenge } = await handleNeedsAuthorization(sent.response, options.serviceDid, options.resolveDid, { request: sent.request as { method: string; params: Record<string, unknown> }, now: now() });
+  if (held !== undefined) grants.drop(key);
+  const prompt: ConsentPrompt = { authorizationUrl: challenge.authorizationUrl, scopes: challenge.scopes, expiresAt: challenge.expiresAt, message: challenge.message };
+  // A grant the user already gave that covers this request: nothing to ask.
+  const [existing] = await findConsentGrants({ ...verifyOptions, signer: options.signer, authorizationUrl: prompt.authorizationUrl, fetch: options.fetch, now: now() }).catch(() => []);
+  if (existing !== undefined) return sendWith(existing);
+
+  grants.setPending(key, prompt);
+  await options.onAuthorizationRequired?.(prompt);
+  if (options.waitForUser === false) return waiting(prompt);
+  let approved: ApprovedConsent;
+  try {
+    approved = await awaitConsentHop(prompt.authorizationUrl, {
+      ...verifyOptions,
+      fetch: options.fetch,
+      intervalMs: options.intervalMs,
+      timeoutMs: options.timeoutMs,
+      sleep: options.sleep,
+    });
+  } catch (error) {
+    // Declined, expired or timed out: the link is spent either way for this call.
+    if (!(error instanceof ConsentFlowError) || error.reason !== ConsentReasons.TIMEOUT) grants.setPending(key, undefined);
+    throw error;
+  }
+  return sendWith(approved.hop);
 }

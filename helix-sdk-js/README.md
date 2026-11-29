@@ -66,6 +66,45 @@ The service side is one line, `helixMcpGate` in
 [`@helixid/mcp-middleware`](../mcp-middleware). It verifies each call
 in-process and sends audit by itself.
 
+### Acting for a user
+
+When a service needs the user's consent it answers the call with a link to
+Helix's consent page. The user chooses there how long to allow the agent
+for, and signs one grant with their own key. `callWithConsent` runs that
+whole loop: it checks the service's signature on the answer, hands you the
+link, waits for the user, and sends the call again with the grant.
+
+```ts
+const send = async (request) => {
+  const reply = await fetch('https://your-server.example/mcp', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: crypto.randomUUID(), ...request }),
+  });
+  if (!reply.ok) throw Object.assign(new Error(`refused: ${reply.status}`), { status: reply.status });
+  return (await reply.json()).result;
+};
+
+const result = await kyaos.consent.callWithConsent(
+  { name: 'place_order', arguments: { item: 'tea' } },
+  {
+    signer,
+    serviceDid: process.env.TARGET_SERVICE!,
+    send,
+    resolveDid,                                    // resolves the service's DID document
+    user: 'ada',                                   // your own name for the user; leave out for a one-user agent
+    onAuthorizationRequired: ({ authorizationUrl }) => console.log(`Open ${authorizationUrl} to allow this`),
+  },
+);
+```
+
+There is no chain file to create or keep. The grant is held in memory per
+user and service. After a restart the SDK reads it back from Helix the first
+time the service asks. A grant is never renewed: when it ends, or the user
+withdraws it, the user is asked again. Pass `waitForUser: false` to get
+`{ status: 'authorization_required', authorizationUrl }` back at once; the
+next call picks the grant up after the user approved.
+
 ## Architecture
 
 Follows the **SDK-API-only** design:
@@ -79,8 +118,9 @@ verifies a call in-process, with the local verifier.
 hosts the agent's DID document; the agent signs through
 `HelixCustodialSigner`. Or the agent holds its own key (`helix init`,
 `EnvSigner`) and can host its own DID document. Both sign the same request
-proof and verify the same way. Consent is the user's own did:key signing the
-root hop on Helix's consent page (`kyaos.consent`, story L3-H).
+proof and verify the same way. Consent is the user's own did:key signing one
+grant on Helix's consent page, for as long as the user chooses there
+(`kyaos.consent`).
 `AgentWallet` is for an issuer's own key material only.
 
 ## Modules
