@@ -88,3 +88,18 @@ export function describeConsent(settings: ConsentSettings | undefined): string {
   if (settings === undefined) return 'off (set KYAOS_HELIX_CONSENT_URL)';
   return `Helix ${settings.helixUrl}, window ${settings.windowSeconds} s${settings.demoUser === undefined ? '' : `, demo user ${settings.demoUser}`}`;
 }
+
+/** Per-tool settings, as the middleware takes them. */
+export type ToolSettings = Record<string, { minimumLevel?: 'L1' | 'L2' | 'L3'; requireDelegation?: boolean }>;
+
+/**
+ * With Helix consent on, every tool needs the user's consent: the agent's own
+ * base visas do not cover it, only a grant from a consent (or a chain it
+ * starts) does. Without this, an agent holding the scope calls on its own
+ * authority and the consent page is never shown. Other per-tool settings stay.
+ */
+export function requireConsentFor(tools: ToolSettings | undefined, toolNames: readonly string[]): ToolSettings {
+  const result: ToolSettings = { ...(tools ?? {}) };
+  for (const tool of toolNames) result[tool] = { ...result[tool], requireDelegation: true };
+  return result;
+}

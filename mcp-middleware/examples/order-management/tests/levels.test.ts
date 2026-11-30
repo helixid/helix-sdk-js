@@ -18,6 +18,8 @@ describe('readLevelSettings (story C-C)', () => {
     expect(settings).toEqual({ minimumLevel: 'L2', tools: { lookup_order: { minimumLevel: 'L1' }, cancel_order: { minimumLevel: 'L3' } }, l3MinusSatisfiesL3: false });
     expect(describeLevelSettings(settings)).toBe('minimum level L2 (lookup_order L1, cancel_order L3), L3-minus refused for L3');
     expect(readLevelSettings({ KYAOS_L3_MINUS_SATISFIES_L3: '1' }, TOOLS)).toEqual({ l3MinusSatisfiesL3: true });
+    // A tool that only needs consent has no level of its own to describe.
+    expect(describeLevelSettings({ tools: { lookup_order: { requireDelegation: true } } })).toBe('minimum level L3');
   });
 
   it('refuses a level that does not exist, an entry that is not tool=level, an unknown tool and a bad switch', () => {

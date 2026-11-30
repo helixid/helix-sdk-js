@@ -49,6 +49,8 @@ export function readLevelSettings(env: Readonly<Record<string, string | undefine
 
 /** One line for the startup log: the default minimum and the per-tool ones. */
 export function describeLevelSettings(settings: LevelSettings): string {
-  const tools = Object.entries(settings.tools ?? {}).map(([tool, setting]) => `${tool} ${setting.minimumLevel}`);
+  const tools = Object.entries(settings.tools ?? {})
+    .filter(([, setting]) => setting.minimumLevel !== undefined)
+    .map(([tool, setting]) => `${tool} ${setting.minimumLevel}`);
   return `minimum level ${settings.minimumLevel ?? 'L3'}${tools.length > 0 ? ` (${tools.join(', ')})` : ''}${settings.l3MinusSatisfiesL3 === false ? ', L3-minus refused for L3' : ''}`;
 }

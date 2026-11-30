@@ -16,7 +16,8 @@ const AGENT = `did:key:${publicKeyToMultibase(agentKeys.publicKey)}`;
 const agentSigner = new kyaos.EnvSigner({ did: AGENT, kid: AGENT.slice('did:key:'.length), envVar: 'AGENT_KEY', env: { AGENT_KEY: agentKeys.privateKey } });
 const keys = generateKeyPair();
 const document = buildDIDDocument(SERVICE, keys.publicKey);
-const resolveDid = async (did: string) => (did === SERVICE ? document : kyaos.verifier.didKeyDocument(did) ?? null);
+// did:key documents are plain DID documents; the transport takes any resolver that answers a document.
+const resolveDid = (async (did: string) => (did === SERVICE ? document : kyaos.verifier.didKeyDocument(did) ?? null)) as unknown as NonNullable<HelixTransportOptions['resolveDid']>;
 const signer = new kyaos.EnvSigner({ did: SERVICE, envVar: 'SAMPLE_SERVICE_KEY', env: { SAMPLE_SERVICE_KEY: keys.privateKey } });
 
 // The agent's account (a did:key here) signs it one base visa, for orders:read: what the service grants it.

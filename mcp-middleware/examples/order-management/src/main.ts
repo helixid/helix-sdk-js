@@ -36,7 +36,7 @@ import { TOOL_SCOPES } from './orders.js';
 import { FORWARD_TOOL, type DownstreamOptions } from './downstream.js';
 import { describeForwarders, forwardersFromEnv } from './delegation-env.js';
 import { LEVEL_VARIABLES, describeLevelSettings, readLevelSettings } from './levels.js';
-import { consentFromSettings, describeConsent, readConsentSettings, type ConsentSettings } from './consent-env.js';
+import { consentFromSettings, describeConsent, readConsentSettings, requireConsentFor, type ConsentSettings } from './consent-env.js';
 import { describeWellKnown, wellKnownFromEnv, type WellKnownFromEnv } from './well-known-env.js';
 
 /**
@@ -634,6 +634,8 @@ if (serviceDid) {
   } catch (error) {
     fail((error as Error).message);
   }
+  // With Helix consent on, every tool needs the user's consent (its own base visas do not cover it).
+  if (consentSettings) auth.tools = requireConsentFor(auth.tools, Object.keys(TOOL_SCOPES));
   const localVerifier = createLocalVerifier({
     serviceDid,
     statusCache,
@@ -759,7 +761,7 @@ server.listen(port, host, () => {
   console.log(
     `  Consent:     ${
       consentSettings
-        ? `needs_authorization challenges to Helix's consent page (story L3-H): ${describeConsent(consentSettings)}; retries verified by the local verifier`
+        ? `needs_authorization challenges to Helix's consent page (story L3-H): ${describeConsent(consentSettings)}; every tool needs the user's consent; retries verified by the local verifier`
         : authorizationUrl
         ? `needs_authorization challenges to ${authorizationUrl}, resume tokens ${env['KYAOS_NONCE_STORE']?.trim().toLowerCase() === 'redis' ? 'in redis (KYAOS_REDIS_URL)' : 'in memory'}, retries ${demo ? 'checked structurally (DEMO_MODE, no signature verification)' : 'refused until a verifier is wired in'}`
         : 'off (set KYAOS_HELIX_CONSENT_URL or KYAOS_AUTHORIZATION_URL)'

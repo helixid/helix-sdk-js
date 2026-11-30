@@ -4,7 +4,7 @@
 // Story L3-H in the sample: the challenge's consent page is Helix's when KYAOS_HELIX_CONSENT_URL is set.
 import { describe, expect, it, vi } from 'vitest';
 import { generateKeyPair, kyaos } from '@helixid/sdk-js';
-import { consentFromSettings, describeConsent, readConsentSettings } from '../src/consent-env.js';
+import { consentFromSettings, describeConsent, readConsentSettings, requireConsentFor } from '../src/consent-env.js';
 
 const SERVICE = 'did:web:shop.example:services:aa';
 const AGENT = 'did:web:helix.example:agents:bb';
@@ -67,5 +67,17 @@ describe('consentFromSettings', () => {
     const bare = consentFromSettings({ helixUrl: 'https://helix.example', windowSeconds: 60 }, SERVICE, signer, () => holder.verifier);
     await bare.authorizationUrl(context, { ...context, oauthSubject: 'bob' });
     fetchMock.mockRestore();
+  });
+});
+
+describe('requireConsentFor', () => {
+  it("keeps every tool out of the agent's own authority, and keeps the other per-tool settings", () => {
+    expect(requireConsentFor(undefined, ['lookup_order', 'cancel_order'])).toEqual({
+      lookup_order: { requireDelegation: true },
+      cancel_order: { requireDelegation: true },
+    });
+    expect(requireConsentFor({ lookup_order: { minimumLevel: 'L2' } }, ['lookup_order'])).toEqual({
+      lookup_order: { minimumLevel: 'L2', requireDelegation: true },
+    });
   });
 });
