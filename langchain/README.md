@@ -6,7 +6,7 @@ Thin LangChain/LangGraph adapter for Helix ID. `HelixIDToolWrapper` gives a wrap
 import { kyaos } from '@helixid/sdk-js';
 import { HelixIDToolWrapper, signCurrentRequest, filterToolsByScope } from '@helixid/langchain';
 
-const signer = new kyaos.EnvSigner({ did: process.env.AGENT_DID! }); // key in HELIX_SIGNING_KEY
+const signer = new kyaos.EnvSigner(); // reads HELIX_AGENT_DID and HELIX_SIGNING_KEY
 
 // Inside the tool's _call:
 //   const request = await signCurrentRequest({ name: 'lookup_order', arguments: { orderId } });

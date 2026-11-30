@@ -39,4 +39,11 @@ describe('the default kid of a signer (F-1 fix: a did:key signs as its own verif
     expect(kidFragment('did:web:helix.example')).toBe('key-1');
     expect(new CustodyEnvSigner({ did: DID_KEY, envVar: 'K', env }).kid).toBe(multibase);
   });
+
+  it('reads the agent DID from HELIX_AGENT_DID when none is passed, in both signers', () => {
+    expect(new EnvSigner({ envVar: 'K', env: { ...env, HELIX_AGENT_DID: ` ${DID_KEY} ` } })).toMatchObject({ did: DID_KEY, kid: multibase });
+    expect(new CustodyEnvSigner({ envVar: 'K', env: { ...env, HELIX_AGENT_DID: DID_KEY } }).did).toBe(DID_KEY);
+    expect(() => new EnvSigner({ env: {} })).toThrow('EnvSigner: pass did, or set HELIX_AGENT_DID');
+    expect(() => new EnvSigner({ env: { HELIX_AGENT_DID: 'agent' } })).toThrow('EnvSigner: did must be a DID');
+  });
 });
