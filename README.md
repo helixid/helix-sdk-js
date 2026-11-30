@@ -23,11 +23,11 @@ guides, and reference. This README covers only what is specific to this reposito
 
 | Package | What it is |
 |---|---|
-| [`helix-sdk-js`](helix-sdk-js) — `@helixid/sdk-js` | Core SDK: `HelixClient` (onboarding, server-side VP signing, delegation, verification) plus DID/VC/VP primitives. Every other package here builds on this one. |
+| [`helix-sdk-js`](helix-sdk-js) — `@helixid/sdk-js` | Core SDK: the per-request proof an agent signs (`kyaos.withRequestProof`), the Signers (`HelixCustodialSigner` for a Helix-held key, `EnvSigner` for your own), the local verifier, and `HelixClient` for the API. Every other package here builds on this one. |
 | [`cli`](cli) — `@helixid/cli` | The `helix` command-line tool for platform operators — DID/wallet/status-list/VC lifecycle. Single canonical implementation; not duplicated per SDK language. |
 | [`mcp-server`](mcp-server) — `@helixid/mcp-server` | Standalone MCP server exposing the same platform-operator workflows as `cli`, as tools for an MCP client/agent instead of shell commands. |
-| [`mcp-middleware`](mcp-middleware) — `@helixid/mcp-middleware` | Library for *other* MCP servers/clients — inbound VP verification and outbound VP attachment for agent-to-tool calls. Not a server itself; see that package's README for how it differs from `mcp-server`. |
-| [`langchain`](langchain) — `@helixid/langchain` | LangChain/LangGraph integration — VP enforcement at agent execution boundaries, per-tool scope checking. |
+| [`mcp-middleware`](mcp-middleware) — `@helixid/mcp-middleware` | Library for *other* MCP servers/clients — the one-line gate (`helixMcpGate`) that verifies each call's request proof in-process, enforces per-tool scopes and sends audit by itself. Not a server itself; see that package's README for how it differs from `mcp-server`. |
+| [`langchain`](langchain) — `@helixid/langchain` | LangChain/LangGraph integration — a request proof on each tool call, per-tool scope checking. |
 | [`widget`](widget) — `@helixid/widget` | Browser-embeddable consent widget — SP-side scope resolution and a headless consent-selection controller for issuing `DelegationGrantCredential`s. |
 | [`did-hedera`](did-hedera) — `@helixid/did-hedera` | Optional `did:hedera` method support (HCS anchoring, mirror-node resolution). A real-money-spending dependency; install only where Hedera support is actually needed. |
 

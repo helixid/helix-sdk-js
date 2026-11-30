@@ -34,7 +34,8 @@ export interface Signer {
 }
 
 export interface EnvSignerOptions {
-  did: string;
+  /** The agent's DID. Default `HELIX_AGENT_DID` from `env`. */
+  did?: string;
   /** Verification-method fragment. Default `defaultKidFragment(did)`: the multibase value for a did:key, else `key-1`. */
   kid?: string;
   /** Name of the variable holding the private key. Default `HELIX_SIGNING_KEY`. */
@@ -61,10 +62,11 @@ export function defaultKidFragment(did: string): string {
 }
 
 /**
- * The only Signer for now: an Ed25519 private key (raw 32-byte hex or PKCS8
- * DER seed hex, as `HELIX_SIGNING_KEY` already is) read from an environment
- * variable at every `sign()` call. The instance itself never holds the key,
- * so serialising or logging a Signer leaks nothing.
+ * The Signer for a key you hold yourself: an Ed25519 private key (raw 32-byte
+ * hex or PKCS8 DER seed hex, as `HELIX_SIGNING_KEY` already is) read from an
+ * environment variable at every `sign()` call. The instance itself never
+ * holds the key, so serialising or logging a Signer leaks nothing. An agent
+ * whose key Helix holds signs through `HelixCustodialSigner` instead.
  */
 export class EnvSigner implements Signer {
   readonly did: string;
@@ -74,18 +76,21 @@ export class EnvSigner implements Signer {
   readonly #envVar: string;
   readonly #env: Readonly<Record<string, string | undefined>>;
 
-  constructor(options: EnvSignerOptions) {
-    if (!options.did.startsWith('did:')) {
+  constructor(options: EnvSignerOptions = {}) {
+    const env = options.env ?? process.env;
+    const did = options.did ?? env['HELIX_AGENT_DID']?.trim();
+    if (did === undefined || did === '') throw new Error('EnvSigner: pass did, or set HELIX_AGENT_DID');
+    if (!did.startsWith('did:')) {
       throw new Error('EnvSigner: did must be a DID');
     }
-    const kid = (options.kid ?? defaultKidFragment(options.did)).replace(/^#/, '');
+    const kid = (options.kid ?? defaultKidFragment(did)).replace(/^#/, '');
     if (kid.length === 0 || kid.includes('#')) {
       throw new Error('EnvSigner: kid must be a verification-method fragment without "#"');
     }
-    this.did = options.did;
+    this.did = did;
     this.kid = kid;
     this.#envVar = options.envVar ?? DEFAULT_SIGNING_KEY_ENV_VAR;
-    this.#env = options.env ?? process.env;
+    this.#env = env;
   }
 
   /** `<did>#<kid>`, what the JWS header carries. */

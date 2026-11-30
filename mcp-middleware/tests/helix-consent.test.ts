@@ -19,7 +19,7 @@ function fakeHelix(status = 201) {
   const fetch: kyaos.consent.ConsentFetch = vi.fn(async (url: string, init?: { body?: string }) => {
     const body = JSON.parse(init?.body ?? '{}') as { request?: string };
     requests.push(body.request ?? '');
-    if (url.endsWith('/withdrawals')) return { ok: true, status: 200, json: async () => ({ consentId: 'c1', withdrawn: ['c1'], userDid: 'did:key:z', revoked: [] }) };
+    if (url.endsWith('/withdrawals')) return { ok: true, status: 200, json: async () => ({ consentId: 'c1', userDid: 'did:key:z', revoked: ['c1'] }) };
     return { ok: status < 300, status, json: async () => (status < 300 ? { id: 'abc', authorizationUrl: `${HELIX}/consent/abc`, resultUrl: '', expiresAt: 1, status: 'pending' } : { error: { code: 'X' } }) };
   });
   return { fetch, requests };
@@ -32,13 +32,12 @@ describe('createHelixConsent', () => {
   it('creates one consent request per challenge, for the caller as this service knows them', async () => {
     const { fetch, requests } = fakeHelix();
     let now = Date.parse('2026-11-24T00:00:00Z');
-    const consent = createHelixConsent({ helixUrl: HELIX, serviceDid: SERVICE, signer, windowSeconds: 3600, hopLifetimeSeconds: 300, display: { serviceName: 'Shop' }, returnUrl: 'https://shop.example/back', fetch, now: () => now });
+    const consent = createHelixConsent({ helixUrl: HELIX, serviceDid: SERVICE, signer, windowSeconds: 3600, display: { serviceName: 'Shop' }, returnUrl: 'https://shop.example/back', fetch, now: () => now });
     const url = await consent.authorizationUrl({ agentDid: AGENT, tool: 'list_orders', scopes: ['orders:read'] }, input({ oauthSubject: 'user-7' }));
     expect(url).toBe(`${HELIX}/consent/abc`);
     expect(claims(requests[0]!)).toMatchObject({
       iss: SERVICE,
       serviceUserId: 'user-7',
-      hopLifetimeSeconds: 300,
       display: { serviceName: 'Shop' },
       returnUrl: 'https://shop.example/back',
       grant: { validUntil: '2026-11-24T01:00:00.000Z', credentialSubject: { invoker: AGENT, invocationTarget: SERVICE, parentCapability: SERVICE, allowedAction: ['orders:read'] } },
@@ -47,7 +46,6 @@ describe('createHelixConsent', () => {
     const plain = createHelixConsent({ helixUrl: HELIX, serviceDid: SERVICE, signer, windowSeconds: 60, serviceUserOf: async () => 'u-9', fetch });
     await plain.authorizationUrl({ agentDid: AGENT, tool: 't', scopes: ['a'] }, input());
     expect(claims(requests[1]!)).toMatchObject({ serviceUserId: 'u-9' });
-    expect(claims(requests[1]!)).not.toHaveProperty('hopLifetimeSeconds');
     expect(await plain.withdraw('c1')).toMatchObject({ consentId: 'c1' });
     expect(claims(requests[2]!)).toMatchObject({ iss: SERVICE, consentId: 'c1' });
   });

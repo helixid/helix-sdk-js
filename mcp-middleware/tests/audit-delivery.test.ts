@@ -61,9 +61,9 @@ class FakeRecorder implements AuditRecorderClient {
   }
 }
 
-function setup() {
+function setup(delivery: 'required' | 'best-effort' = 'required') {
   const recorder = new FakeRecorder();
-  const audit = createMcpAuditTrail({ reporter: createAuditDelivery({ recorder }), serviceDid: SERVICE_DID });
+  const audit = createMcpAuditTrail({ reporter: createAuditDelivery({ recorder, delivery, onDeliveryFailure: () => undefined }), serviceDid: SERVICE_DID });
   return { recorder, audit, call: audit.beginToolCall({ toolName: 'get_order' }) };
 }
 
@@ -116,6 +116,16 @@ describe('runAuditedTool (required delivery)', () => {
     expect(errors).toHaveBeenCalledWith(expect.any(AuditDeliveryError), 'terminal');
   });
 
+  it('by default (best-effort) a failed audit write never stops or marks the call', async () => {
+    const { recorder, call } = setup('best-effort');
+    recorder.failOn.add('*');
+    const errors = vi.fn();
+    const handler = vi.fn(async () => ok);
+    expect(await runAuditedTool(call, handler, { onAuditError: errors })).toBe(ok);
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(errors).not.toHaveBeenCalled();
+  });
+
   it('marks a result degraded without losing what it carried', () => {
     expect(markAuditDegraded({ content: [] }, 'r')).toEqual({ content: [], isError: true, _meta: { [AUDIT_META_KEY]: { status: 'degraded', reason: 'r' } } });
     expect(markAuditDegraded({ _meta: { [AUDIT_META_KEY]: 'not an object' } }, 'r')._meta).toEqual({ [AUDIT_META_KEY]: { status: 'degraded', reason: 'r' } });
@@ -152,9 +162,25 @@ describe('createHelixAuditDelivery', () => {
     }
   };
 
-  it('submits to the HelixID recorder in required mode by default', async () => {
+  it('warns and goes on by default: a write the recorder refused is one console line, not an error', async () => {
     const recorder = new FakeRecorder();
-    const sink = createHelixAuditDelivery({ baseUrl: 'https://api.example.com', apiKey: 'k', fetch: fetchFor(recorder), timeoutMs: 1_000, ledgerId: 'ledger_x' });
+    const sink = createHelixAuditDelivery({ baseUrl: 'https://api.example.com', apiKey: 'k', fetch: fetchFor(recorder) });
+    expect(sink.delivery).toBe('best-effort');
+    const audit = createMcpAuditTrail({ reporter: sink, serviceDid: SERVICE_DID });
+    expect((await audit.tool('started', { outcome: 'unknown' })).receipt?.recorderReceipt.jws).toBe('receipt-1');
+    recorder.failOn.add('*');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      expect((await audit.tool('completed', { outcome: 'succeeded' })).receipt).toBeUndefined();
+      expect(warn.mock.calls.map((call) => call[0])).toEqual(['HelixID: audit write failed: The audit recorder refused the submission (503 AUDIT_JOURNAL_FAILURE)']);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('submits to the HelixID recorder in required mode when asked: the fail-closed option', async () => {
+    const recorder = new FakeRecorder();
+    const sink = createHelixAuditDelivery({ baseUrl: 'https://api.example.com', apiKey: 'k', delivery: 'required', fetch: fetchFor(recorder), timeoutMs: 1_000, ledgerId: 'ledger_x' });
     expect(sink.delivery).toBe('required');
     const audit = createMcpAuditTrail({ reporter: sink, serviceDid: SERVICE_DID });
     const recorded = await audit.tool('started', { outcome: 'unknown' });
@@ -163,14 +189,13 @@ describe('createHelixAuditDelivery', () => {
     await expect(audit.tool('completed', { outcome: 'succeeded' })).rejects.toThrow(/AUDIT_JOURNAL_FAILURE/);
   });
 
-  it('refuses at startup: buffered with no outbox or an ephemeral one, best-effort without AAP-1', () => {
+  it('refuses at startup: buffered with no outbox or an ephemeral one', () => {
     const base = { baseUrl: 'https://api.example.com', apiKey: 'k' };
     expect(() => createHelixAuditDelivery({ ...base, delivery: 'buffered' })).toThrow(/durable outbox/);
     expect(() => createHelixAuditDelivery({ ...base, delivery: 'buffered', outbox: 'memory' })).toThrow(/ephemeral outbox is refused/);
     expect(() => createHelixAuditDelivery({ ...base, delivery: 'buffered', outbox: new MemoryAuditOutbox() })).toThrow(/ephemeral outbox is refused/);
-    expect(() => createHelixAuditDelivery({ ...base, delivery: 'best-effort' })).toThrow(/AAP-1 only/);
-    const accepted = createHelixAuditDelivery({ ...base, delivery: 'best-effort', acceptAap1: true });
-    expect(accepted.profile).toBe('AAP-1');
+    expect(createHelixAuditDelivery({ ...base, delivery: 'best-effort' }).profile).toBe('AAP-1');
+    expect(createHelixAuditDelivery({ ...base, delivery: 'required' }).profile).toBe('AAP-2');
   });
 
   it('buffers to a durable outbox directory and delivers on its interval', async () => {

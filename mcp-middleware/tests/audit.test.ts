@@ -3,19 +3,15 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //    http://www.apache.org/licenses/LICENSE-2.0
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   MemoryAuditSink,
   keyedCommitmentValue,
   parseAuditEvent,
-  type AuditProducerEvent,
-  type AuditTrailEntry,
 } from '@helixid/sdk-js';
 import {
   McpAuditTrail,
   ToolCallAudit,
-  createHelixAuditReporter,
-  createHelixAuditSink,
   createMcpAuditTrail,
   createNeedsAuthorization,
   type ToolAuditEvent,
@@ -44,63 +40,19 @@ const decision = (overrides: Partial<ToolAuditEvent> = {}): ToolAuditEvent => ({
   ...overrides,
 });
 
-describe('createHelixAuditReporter', () => {
-  afterEach(() => vi.unstubAllGlobals());
-
-  const entry: AuditTrailEntry = {
-    event: { eventType: 'session.established' } as unknown as AuditProducerEvent,
-    canonical: '{"eventType":"session.established"}',
-    eventDigest: `sha256:${'0'.repeat(64)}`,
-  };
-
-  it('posts the canonical event text with the bearer key, trailing slash trimmed', async () => {
-    const f = vi.fn(async () => new Response('{"recorded":true}', { status: 201 }));
-    const reporter = createHelixAuditReporter({ baseUrl: 'http://localhost:3680///', apiKey: 'hak', fetch: f as unknown as typeof fetch, timeoutMs: 50 });
-    await reporter.append(entry);
-    const [url, init] = f.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe('http://localhost:3680/v1/audit-log/events');
-    expect(init.method).toBe('POST');
-    expect(init.headers).toEqual({ 'content-type': 'application/json', authorization: 'Bearer hak' });
-    expect(init.body).toBe(entry.canonical);
-    expect(init.signal).toBeInstanceOf(AbortSignal);
-  });
-
-  it('throws on a non-2xx answer', async () => {
-    const f = vi.fn(async () => new Response('nope', { status: 500 }));
-    const reporter = createHelixAuditReporter({ baseUrl: 'http://localhost:1', apiKey: 'k', fetch: f as unknown as typeof fetch });
-    await expect(reporter.append(entry)).rejects.toThrow('audit-log/events responded 500');
-  });
-
-  it('uses the global fetch and a 5 s timeout by default', async () => {
-    const f = vi.fn(async () => new Response('{}', { status: 201 }));
-    vi.stubGlobal('fetch', f);
-    await createHelixAuditReporter({ baseUrl: 'http://localhost:1', apiKey: 'k' }).append(entry);
-    expect(f).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe('createHelixAuditSink', () => {
-  it('passes sourceId and includeToolNames through to the trail', async () => {
-    const f = vi.fn(async () => new Response('{}', { status: 201 }));
-    const sink = createHelixAuditSink({
-      baseUrl: 'http://localhost:1',
-      apiKey: 'k',
-      serviceDid: SERVICE,
-      sourceId: 'orders-eu-1',
-      includeToolNames: true,
-      fetch: f as unknown as typeof fetch,
-    });
-    await sink(decision({ authMethod: 'oauth', oauthSubject: 'user-9', agentDid: undefined }));
-    const body = JSON.parse((f.mock.calls[0] as unknown as [string, RequestInit])[1].body as string);
+describe('a trail\'s toolAuditSink', () => {
+  it('passes sourceId and includeToolNames through to the events', async () => {
+    const { trail, sink } = trailWithSink({ sourceId: 'orders-eu-1', includeToolNames: true });
+    await trail.toolAuditSink()(decision({ authMethod: 'oauth', oauthSubject: 'user-9', agentDid: undefined }));
+    const body = sink.events[0]!;
     expect(body.source.sourceId).toBe('orders-eu-1');
     expect(body.action).toEqual({ category: 'authorization', name: 'lookup_order' });
     expect(body.eventType).toBe('authorization.approved');
   });
 
-  it('lets a failed POST propagate to the caller (the middleware reports it through onAuditError)', async () => {
-    const f = vi.fn(async () => new Response('', { status: 401 }));
-    const sink = createHelixAuditSink({ baseUrl: 'http://localhost:1', apiKey: 'k', serviceDid: SERVICE, fetch: f as unknown as typeof fetch });
-    await expect(sink(decision())).rejects.toThrow('responded 401');
+  it('lets a failed write propagate to the caller (the middleware turns it into a warning)', async () => {
+    const trail = createMcpAuditTrail({ reporter: { append: async () => { throw new Error('responded 401'); } }, serviceDid: SERVICE });
+    await expect(trail.toolAuditSink()(decision())).rejects.toThrow('responded 401');
   });
 });
 

@@ -1,4 +1,4 @@
-import type { AuditProducerEvent, AuditSink } from '../audit/index.js';
+import type { AuditProducerEvent } from '../audit/index.js';
 import { generateKeyPair, type KeyPair } from '../core/keys.js';
 import { SDKOnlyModeNoAPIError } from '../errors/index.js';
 import { verifyJWT } from '../core/jwt.js';
@@ -169,7 +169,6 @@ const DEFAULT_ENTERPRISE_URL = 'https://api.helixid.dev';
 export class HelixClient {
   private http: HttpAdapterLike;
   private readonly sdkOnlyMode: boolean;
-  private readonly apiAuditEnabled: boolean;
   private readonly apiKey: string | undefined;
 
   constructor(apiUrl?: string);
@@ -193,9 +192,6 @@ export class HelixClient {
     }
 
     this.sdkOnlyMode = resolvedUrl === undefined;
-    // POST /v1/audit-log/events takes an admin or account key, so an API key
-    // enables audit writes just as the admin key does.
-    this.apiAuditEnabled = !this.sdkOnlyMode && Boolean(options?.adminApiKey || options?.apiKey);
     // The adapter sends whichever credential was given on every call, so
     // enterprise (apiKey) and core (adminApiKey) differ only in which routes
     // a method targets, never in how it authenticates.
@@ -374,9 +370,12 @@ export class HelixClient {
   }
 
   /**
-   * Onboards an agent in one call — agent self-custody has been retired.
-   * The server generates and holds the private key itself; no local
-   * keypair, no wallet file, no passphrase. `enrollmentToken` must already
+   * Onboards an agent in one call through the legacy enrolment route
+   * (`POST /v1/onboard`): the server generates and holds the private key, so
+   * there is no local keypair, wallet file or passphrase. New agents are
+   * created through the custody routes instead: in the console (a Helix-held
+   * key by default), or with `helix init` to keep a key of your own.
+   * `enrollmentToken` must already
    * exist (see `POST /v1/enrollment-tokens`, not exposed as an SDK method —
    * it's an agent-owner action, typically taken via Console or a direct API
    * call, not something the onboarding agent itself does).
@@ -404,24 +403,6 @@ export class HelixClient {
 
   __setTestHttpAdapter(adapter: HttpAdapterLike): void {
     this.http = adapter;
-  }
-
-  /**
-   * Records one typed producer event (`POST /v1/audit-log/events`): the body is
-   * the event exactly as an `AuditTrail` built it, validated strictly by the
-   * API. A no-op without an API key (audit writes need one). Errors propagate:
-   * a producer that must not fail on an audit write (the wallet) catches them.
-   */
-  async recordAuditEvent(event: AuditProducerEvent): Promise<void> {
-    if (!this.apiAuditEnabled) {
-      return;
-    }
-    await this.http.post('/v1/audit-log/events', event);
-  }
-
-  /** An `AuditSink` for an `AuditTrail` whose events this client should report to the API. */
-  auditSink(): AuditSink {
-    return { append: (entry) => this.recordAuditEvent(entry.event) };
   }
 
   private assertAPIConfigured(): void {

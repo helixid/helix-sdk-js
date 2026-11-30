@@ -5,20 +5,19 @@
 
 import { appendFileSync, readFileSync } from 'node:fs';
 import { kyaos } from '@helixid/sdk-js';
-import type { AuditDeliverySink } from '@helixid/sdk-js';
 import {
   RedisStatusCacheStore,
   RedisRotationSequenceStore,
   type RedisRotationSequenceClient,
   type RedisStatusCacheClient,
-  createHelixAuditDelivery,
+  createGateAudit,
   createRevocationSignalClient,
   type RevocationSignalClient,
   createKyaOs,
-  createMcpAuditTrail,
   createLocalVerifier,
   createNeedsAuthorization,
   type AuditSink,
+  type GateAudit,
   type AuthResult,
   type KyaOsRuntime,
   type LocalVerifier,
@@ -37,24 +36,28 @@ import { TOOL_SCOPES } from './orders.js';
 import { FORWARD_TOOL, type DownstreamOptions } from './downstream.js';
 import { describeForwarders, forwardersFromEnv } from './delegation-env.js';
 import { LEVEL_VARIABLES, describeLevelSettings, readLevelSettings } from './levels.js';
-import { consentFromSettings, describeConsent, readConsentSettings, type ConsentSettings } from './consent-env.js';
+import { consentFromSettings, describeConsent, readConsentSettings, requireConsentFor, type ConsentSettings } from './consent-env.js';
 import { describeWellKnown, wellKnownFromEnv, type WellKnownFromEnv } from './well-known-env.js';
 
 /**
  * Configuration (environment):
  *   PORT, HOST            listen address (default 3700 on 127.0.0.1)
  *   MCP_RESOURCE          public URL of the MCP endpoint (default http://localhost:$PORT/mcp); the OAuth audience
- *   HELIX_API_URL         HelixID API the audit trail writes to. Required whenever HELIX_API_KEY is
- *   HELIX_API_KEY         set: there is deliberately no default URL. Never on the request path. The key
- *                         turns on the audit trail (KYA-OS typed events to the recorder, POST /v1/audit/submissions),
- *                         which names this server as its producer, so it also needs SERVICE_DID.
+ *   HELIX_API_KEY         this service's API key. Turns on the audit the gate sends by itself (KYA-OS
+ *                         typed events to the recorder, POST /v1/audit/submissions), which names this
+ *                         server as its producer, so it also needs SERVICE_DID. Never on the request path.
+ *                         Audit goes to https://api.helixid.dev, and also to HELIX_API_URL when that is
+ *                         set to another address (a self-hosted Helix server).
+ *   HELIX_API_URL         a second HelixID API the audit is also written to
+ *   DEFAULT_HELIX_API_URL replaces https://api.helixid.dev, for local testing and development: set it to
+ *                         your local server so nothing is sent to the hosted API
  *   AUDIT_INCLUDE_TOOL_NAMES=1
  *                         record tool names in audit events (withheld by default: often sensitive)
- *   AUDIT_DELIVERY        required (default): each event's recorder receipt is obtained before the call
- *                         goes on; buffered: events go to a durable outbox (AUDIT_OUTBOX_DIR) and are
- *                         delivered in the background; best-effort: only with AUDIT_ACCEPT_AAP1=1
- *   AUDIT_OUTBOX_DIR      buffered delivery's durable outbox directory (AUDIT_OUTBOX=memory asks for the
- *                         ephemeral one, which buffered delivery refuses at startup)
+ *   AUDIT_DELIVERY        best-effort (default): a failed audit write is a warning and the call runs;
+ *                         required: each event's recorder receipt is obtained before the call goes on,
+ *                         and the call is refused without it; buffered: events go to a durable outbox
+ *                         (AUDIT_OUTBOX_DIR) and are delivered in the background
+ *   AUDIT_OUTBOX_DIR      buffered delivery's durable outbox directory
  *   SERVICE_DID           this server's DID: the KYA-OS door (story F-2). Every tool call that carries
  *                         a request proof in _meta["org.kya-os/request-proof"] (and its delegation chain
  *                         in _meta["org.kya-os/delegation-chain"]) is verified in-process against this
@@ -136,8 +139,8 @@ import { describeWellKnown, wellKnownFromEnv, type WellKnownFromEnv } from './we
  *                         Helix's, where the user's own did:key signs the root hop; a retry's credential is
  *                         verified in full by the local verifier. Needs SERVICE_DID and SERVICE_SIGNING_KEY
  *                         (the consent request is signed by this service). Optional:
- *     KYAOS_CONSENT_WINDOW_SECONDS        the consented window (default 86400)
- *     KYAOS_CONSENT_HOP_LIFETIME_SECONDS  each hop's lifetime inside it, renewed by the agent without a click
+ *     KYAOS_CONSENT_WINDOW_SECONDS        the longest the user may allow (default 86400); the user chooses
+ *                                         this or less on the page, and the grant is never renewed
  *     KYAOS_CONSENT_USER                  the service user for callers without an OAuth subject (one-user demo)
  *     KYAOS_CONSENT_SERVICE_NAME          the consent page's branding
  *   AUDIT_LOG_FILE        append every audit event as one JSON line to this file, next to (or instead
@@ -178,15 +181,10 @@ const env = process.env;
 const port = Number(env['PORT'] ?? 3700);
 const host = env['HOST'] ?? '127.0.0.1';
 const resource = env['MCP_RESOURCE'] ?? `http://localhost:${port}/mcp`;
-const apiUrl = env['HELIX_API_URL'];
 const apiKey = env['HELIX_API_KEY'];
 const serviceDid = env['SERVICE_DID'];
 const demo = env['DEMO_MODE'] === '1';
 
-if (apiKey && !apiUrl) {
-  // An audit sink given only an API key would talk to the hosted production API.
-  fail('HELIX_API_KEY is set but HELIX_API_URL is not; set HELIX_API_URL explicitly (e.g. a local server)');
-}
 if (demo && !['127.0.0.1', 'localhost', '::1'].includes(host)) {
   fail('DEMO_MODE accepts fixed tokens and is only allowed on a loopback HOST');
 }
@@ -348,33 +346,30 @@ const auth: Omit<MCPMiddlewareOptions, 'toolScopes' | 'requiredScopes'> = {
   ...(serviceDid ? { expectedTargetService: serviceDid, serviceDid } : {}),
   onAuditError: (error) => console.error('audit write failed:', error),
 };
-let audit: McpAuditTrail | undefined;
-if (apiUrl && apiKey) {
-  // The audit trail is the only thing that talks to the Helix API, and never on the request path.
+// The audit the gate sends by itself: HELIX_API_KEY is all it asks for. Built here, not left to the
+// gate, so the sample can record its outbound calls on the same trail (one source, one sequence).
+let gateAudit: GateAudit | undefined;
+if (apiKey) {
   if (!serviceDid) fail('HELIX_API_KEY turns on the audit trail, whose events name this server: set SERVICE_DID');
-  // A-2: delivery to the HelixID recorder (POST /v1/audit/submissions).
-  const delivery = env['AUDIT_DELIVERY'] || 'required';
+  const delivery = env['AUDIT_DELIVERY'] || 'best-effort';
   if (delivery !== 'required' && delivery !== 'buffered' && delivery !== 'best-effort') {
-    fail(`AUDIT_DELIVERY must be required, buffered or best-effort (got ${delivery})`);
+    fail(`AUDIT_DELIVERY must be best-effort, required or buffered (got ${delivery})`);
   }
-  let reporter: AuditDeliverySink;
   try {
-    reporter = createHelixAuditDelivery({
-      baseUrl: apiUrl,
-      apiKey,
+    gateAudit = createGateAudit({
+      serviceDid,
+      env,
       delivery,
-      ...(env['AUDIT_OUTBOX'] === 'memory' ? { outbox: 'memory' as const } : {}),
+      includeToolNames: env['AUDIT_INCLUDE_TOOL_NAMES'] === '1',
       ...(env['AUDIT_OUTBOX_DIR'] ? { outboxDir: env['AUDIT_OUTBOX_DIR'] } : {}),
-      acceptAap1: env['AUDIT_ACCEPT_AAP1'] === '1',
-      onDeliveryFailure: (error) => console.error('audit delivery failed:', error instanceof Error ? error.message : error),
     });
   } catch (error) {
     fail(`audit delivery refused: ${error instanceof Error ? error.message : String(error)}`);
   }
-  audit = createMcpAuditTrail({ reporter, serviceDid, includeToolNames: env['AUDIT_INCLUDE_TOOL_NAMES'] === '1' });
-  // The guard's decisions and the call lifecycle share one trail (one source, one sequence).
-  auth.auditSink = audit.toolAuditSink();
 }
+const audit: McpAuditTrail | undefined = gateAudit?.trail;
+// The guard's decisions and the call lifecycle share one trail.
+if (audit) auth.auditSink = audit.toolAuditSink();
 const auditLogFile = env['AUDIT_LOG_FILE'];
 if (auditLogFile) {
   const helixSink = auth.auditSink;
@@ -639,6 +634,8 @@ if (serviceDid) {
   } catch (error) {
     fail((error as Error).message);
   }
+  // With Helix consent on, every tool needs the user's consent (its own base visas do not cover it).
+  if (consentSettings) auth.tools = requireConsentFor(auth.tools, Object.keys(TOOL_SCOPES));
   const localVerifier = createLocalVerifier({
     serviceDid,
     statusCache,
@@ -725,6 +722,8 @@ process.once('SIGTERM', () => {
   server.close();
 });
 server.listen(port, host, () => {
+  // Prints `HelixID: audit OK`, or the exact reason it is not.
+  void gateAudit?.check();
   const modes = issuers.map((i) => {
     const how = [(i.jwksUri || !i.introspection) && 'jwks', i.introspection && 'introspection'].filter(Boolean).join('+');
     const discovered = (!i.jwksUri && !i.introspection) || (i.introspection && !i.introspection.endpoint);
@@ -750,19 +749,19 @@ server.listen(port, host, () => {
     `  Audit:       ${
       [
         audit
-          ? `${apiUrl}/v1/audit/submissions (KYA-OS recorder, ${env['AUDIT_DELIVERY'] || 'required'} delivery; tool names ${audit.includeToolNames ? 'recorded' : 'withheld'})`
+          ? `${gateAudit!.urls.join(' + ')} (KYA-OS recorder, ${env['AUDIT_DELIVERY'] || 'best-effort'} delivery; tool names ${audit.includeToolNames ? 'recorded' : 'withheld'})`
           : '',
         auditLogFile ? `file ${auditLogFile}` : '',
       ]
         .filter(Boolean)
-        .join(' + ') || 'off (set HELIX_API_URL + HELIX_API_KEY + SERVICE_DID, or AUDIT_LOG_FILE)'
+        .join(' + ') || 'off (set HELIX_API_KEY + SERVICE_DID, or AUDIT_LOG_FILE)'
     }`,
   );
   console.log(`  Identity:    ${identity ? `${identity.publicOrigin}${new URL(resource).pathname.replace(/\/$/, '')}/{did,card}.json` : 'off (set PUBLIC_ORIGIN)'}`);
   console.log(
     `  Consent:     ${
       consentSettings
-        ? `needs_authorization challenges to Helix's consent page (story L3-H): ${describeConsent(consentSettings)}; retries verified by the local verifier`
+        ? `needs_authorization challenges to Helix's consent page (story L3-H): ${describeConsent(consentSettings)}; every tool needs the user's consent; retries verified by the local verifier`
         : authorizationUrl
         ? `needs_authorization challenges to ${authorizationUrl}, resume tokens ${env['KYAOS_NONCE_STORE']?.trim().toLowerCase() === 'redis' ? 'in redis (KYAOS_REDIS_URL)' : 'in memory'}, retries ${demo ? 'checked structurally (DEMO_MODE, no signature verification)' : 'refused until a verifier is wired in'}`
         : 'off (set KYAOS_HELIX_CONSENT_URL or KYAOS_AUTHORIZATION_URL)'

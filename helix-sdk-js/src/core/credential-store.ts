@@ -11,18 +11,17 @@
 // limitations under the License.
 
 /**
- * KYA-OS story F-1 (credential split): what an agent's SDK holds and what it
- * sends. Three kinds of credential, kept apart so changing one never touches
- * another:
+ * What an agent's SDK holds and what it sends, for the agent `agentDid`.
+ * There is no agent identity credential (Harish, 2026-11-30): an agent is
+ * its DID, its base visas and its service visas.
  *
- * - the identity credential Helix issued (no scopes);
- * - one capability attestation per scope (`CapabilityAttestationCredential`),
- *   signed by the owner through {@link CredentialStore.signAttestations} or
- *   by the Helix issuer at onboarding; these resolve from the Entity Card,
- *   so they are stored but not carried in requests;
- * - delegation hops (`DelegationCredential`, SPEC.md §6.10), of which
+ * - one capability attestation per scope (`CapabilityAttestationCredential`,
+ *   a base visa), signed by the agent's account (or by the owner through
+ *   {@link CredentialStore.signAttestations}); these resolve from the Entity
+ *   Card, so they are stored but not carried in requests;
+ * - delegation links (`DelegationCredential`, SPEC.md §6.10), of which
  *   {@link CredentialStore.presentChain} returns the agent's chain root to
- *   leaf beside the identity: that is what a request carries.
+ *   leaf: that is what a request carries.
  *
  * Self-custody invariant (stories rule 7): nothing here talks to an API, and
  * signing goes through a Signer that keeps the key wherever it lives.
@@ -96,19 +95,19 @@ export interface DelegationHop extends StoredCredential {
 }
 
 export interface CredentialStoreData {
-  identity: StoredCredential | null;
+  /** The agent the store is for; default the subject of its attestations. */
+  agentDid: string | null;
   attestations: StoredCredential[];
   hops: StoredCredential[];
 }
 
-/** What a request carries (story F-1 point 7): the identity, then the hops root to leaf. */
+/** What a request carries: the links root to leaf. */
 export interface PresentedChain {
-  identity: StoredCredential;
   hops: StoredCredential[];
 }
 
 export interface SignAttestationsOptions {
-  /** The agent the attestations are about; default the stored identity's subject. */
+  /** The agent the attestations are about; default the store's agent. */
   subjectDid?: string;
   validUntil: string;
   /** One status entry per capability, in order: the owner's own status list, or entries Helix handed out. */
@@ -118,6 +117,12 @@ export interface SignAttestationsOptions {
   ids?: readonly string[];
   /** The proof's `created`; default now. */
   created?: string;
+  /**
+   * The agent's delegation depth limit (0 to 5), written into every base visa.
+   * Helix keeps an owner-signed one only when it equals the limit it holds
+   * for the agent.
+   */
+  maxDelegationDepth?: number;
 }
 
 // The credential type names are the local verifier's (story F-2): one definition for both.
@@ -126,9 +131,8 @@ export { CAPABILITY_ATTESTATION_TYPE, DELEGATION_CREDENTIAL_TYPE, IDENTITY_CREDE
 const VC_V2_CONTEXT = 'https://www.w3.org/ns/credentials/v2';
 const HELIX_CONTEXT = 'https://helixid.io/contexts/v1';
 
-function kindOf(credential: StoredCredential): 'identity' | 'attestation' | 'hop' | undefined {
+function kindOf(credential: StoredCredential): 'attestation' | 'hop' | undefined {
   const types = Array.isArray(credential.type) ? credential.type : [];
-  if (types.includes(IDENTITY_CREDENTIAL_TYPE)) return 'identity';
   if (types.includes(CAPABILITY_ATTESTATION_TYPE)) return 'attestation';
   if (types.includes(DELEGATION_CREDENTIAL_TYPE)) return 'hop';
   return undefined;
@@ -177,19 +181,19 @@ export async function signAttestationDocument<T extends Record<string, unknown>>
 }
 
 export class CredentialStore {
-  private identityCredential: StoredCredential | null;
+  private storedAgentDid: string | null;
   private readonly attestationList: StoredCredential[];
   private readonly hopList: StoredCredential[];
 
   constructor(initial: Partial<CredentialStoreData> = {}) {
-    this.identityCredential = initial.identity ?? null;
+    this.storedAgentDid = initial.agentDid ?? null;
     this.attestationList = [...(initial.attestations ?? [])];
     this.hopList = [...(initial.hops ?? [])];
   }
 
-  /** The store `POST /v1/agents` leaves an agent with: its identity and its onboarding attestations. */
-  static fromOnboarding(response: { identity: StoredCredential; attestations?: StoredCredential[] }): CredentialStore {
-    return new CredentialStore({ identity: response.identity, attestations: response.attestations ?? [] });
+  /** The store `POST /v1/agents` leaves an agent with: its DID and its onboarding attestations (base visas). */
+  static fromOnboarding(response: { agentDid: string; attestations?: StoredCredential[] }): CredentialStore {
+    return new CredentialStore({ agentDid: response.agentDid, attestations: response.attestations ?? [] });
   }
 
   static fromJSON(json: string | CredentialStoreData): CredentialStore {
@@ -198,11 +202,7 @@ export class CredentialStore {
   }
 
   toJSON(): CredentialStoreData {
-    return { identity: this.identityCredential, attestations: [...this.attestationList], hops: [...this.hopList] };
-  }
-
-  get identity(): StoredCredential | null {
-    return this.identityCredential;
+    return { agentDid: this.agentDid ?? null, attestations: [...this.attestationList], hops: [...this.hopList] };
   }
 
   get attestations(): readonly StoredCredential[] {
@@ -213,30 +213,23 @@ export class CredentialStore {
     return this.hopList;
   }
 
-  /** The agent DID the identity names, if an identity is stored. */
+  /** The agent the store is for: the one given, else the subject of its first attestation. */
   get agentDid(): string | undefined {
-    const id = this.identityCredential?.credentialSubject.id;
+    if (this.storedAgentDid !== null) return this.storedAgentDid;
+    const id = this.attestationList[0]?.credentialSubject.id;
     return typeof id === 'string' ? id : undefined;
   }
 
-  /** Routes a credential by its type; refuses anything that is none of the three. */
+  /** Routes a credential by its type; refuses anything that is neither an attestation nor a delegation link. */
   add(credential: StoredCredential): this {
     switch (kindOf(credential)) {
-      case 'identity':
-        return this.setIdentity(credential);
       case 'attestation':
         return this.addAttestation(credential);
       case 'hop':
         return this.addHop(credential);
       default:
-        throw new Error('credential is not an identity, a capability attestation or a delegation hop');
+        throw new Error('credential is neither a capability attestation nor a delegation link');
     }
-  }
-
-  setIdentity(credential: StoredCredential): this {
-    if (kindOf(credential) !== 'identity') throw new Error('not an AgentIdentityCredential');
-    this.identityCredential = credential;
-    return this;
   }
 
   addAttestation(credential: StoredCredential): this {
@@ -284,23 +277,22 @@ export class CredentialStore {
   }
 
   /**
-   * The identity plus the hops that delegate to this agent, ordered root to
-   * leaf by following each hop's `parentCapability` up to the root (whose
-   * parent is the resource itself). With several chains ending at the agent,
+   * The links that delegate to this agent, ordered root to leaf by following
+   * each link's `parentCapability` up to the root (whose parent is the
+   * resource itself). With several chains ending at the agent,
    * `invocationTarget` picks one; otherwise the most recently added wins.
-   * Throws without an identity or when the chain does not link up.
+   * Throws when the store does not know its agent or the chain does not link up.
    */
   presentChain(options: { invocationTarget?: string } = {}): PresentedChain {
-    const identity = this.identityCredential;
-    if (identity === null) throw new Error('no identity credential stored');
     const agentDid = this.agentDid;
+    if (agentDid === undefined) throw new Error('the store names no agent (agentDid)');
     const leaves = this.hopList.filter(
       (hop) =>
         invokerOf(hop) === agentDid &&
         (options.invocationTarget === undefined || hop.credentialSubject['invocationTarget'] === options.invocationTarget),
     );
     const leaf = leaves[leaves.length - 1];
-    if (leaf === undefined) return { identity, hops: [] };
+    if (leaf === undefined) return { hops: [] };
     const byCapability = new Map(this.hopList.map((hop) => [hop.credentialSubject['id'] as string, hop]));
     const chain: StoredCredential[] = [leaf];
     let current = leaf;
@@ -311,7 +303,7 @@ export class CredentialStore {
       chain.unshift(parent);
       current = parent;
     }
-    return { identity, hops: chain };
+    return { hops: chain };
   }
 
   /**
@@ -326,7 +318,9 @@ export class CredentialStore {
     options: SignAttestationsOptions,
   ): Promise<CapabilityAttestation[]> {
     const subjectDid = options.subjectDid ?? this.agentDid;
-    if (subjectDid === undefined) throw new Error('subjectDid is required when no identity is stored');
+    if (subjectDid === undefined) throw new Error('subjectDid is required when the store names no agent');
+    const depth = options.maxDelegationDepth;
+    if (depth !== undefined && (!Number.isInteger(depth) || depth < 0 || depth > 5)) throw new Error('maxDelegationDepth must be a whole number from 0 to 5');
     if (options.statusEntries.length !== capabilities.length) {
       throw new Error('one status entry per capability is required');
     }
@@ -342,7 +336,7 @@ export class CredentialStore {
         issuer: signer.did,
         validFrom: options.validFrom ?? new Date().toISOString(),
         validUntil: options.validUntil,
-        credentialSubject: { id: subjectDid, capability },
+        credentialSubject: { id: subjectDid, capability, ...(options.maxDelegationDepth === undefined ? {} : { maxDelegationDepth: options.maxDelegationDepth }) },
         credentialStatus: options.statusEntries[index]!,
       };
       const attestation = (await signAttestationDocument(document, signer, options.created ?? new Date().toISOString())) as CapabilityAttestation;

@@ -27,8 +27,8 @@ export function createServer(): McpServer {
       description:
         'Create a new DID (did:web or did:hedera) and its encrypted wallet file. ' +
         'did:web also creates its initial status list unless statusList is set to false. ' +
-        'Requires the HELIX_WALLET_PASSPHRASE environment variable. Agents no longer use ' +
-        'this tool — agent self-custody is retired; agents onboard via the API instead.',
+        'Requires the HELIX_WALLET_PASSPHRASE environment variable. This is for an issuer or ' +
+        'service DID; an agent is created in the console, or with `helix init` to keep its own key.',
       inputSchema: {
         method: z.enum(['web', 'hedera']),
         domain: z.string().optional().describe('Domain for did:web (required for method "web")'),

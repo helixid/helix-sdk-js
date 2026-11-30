@@ -32,10 +32,11 @@ export interface OrderServerOptions {
    * Records each tool call's lifecycle (KYA-OS AAP-1): `session.established`,
    * then `tool.call.started` / `completed` / `failed`, or `tool.call.denied`
    * when the guard refuses. Pair it with `auth.auditSink: audit.toolAuditSink()`
-   * so the guard's own decisions join the same call. With required delivery
-   * (A-2) a call that cannot be recorded does not run: a failed session or
-   * intent append stops it, and a failed terminal append marks its result
-   * degraded (`_meta["org.kya-os/audit"]`).
+   * so the guard's own decisions join the same call. A failed audit write is
+   * a warning and the call runs; with `required` delivery (A-2) a call that
+   * cannot be recorded does not run: a failed session or intent append stops
+   * it, and a failed terminal append marks its result degraded
+   * (`_meta["org.kya-os/audit"]`).
    */
   audit?: McpAuditTrail;
   /**
@@ -122,9 +123,12 @@ export function createOrderServer(options: OrderServerOptions): Server {
     ...(options.authorizationServers ? { authorizationServers: options.authorizationServers } : {}),
     ...options.auth,
     toolScopes,
-    ...(options.audit ? { audit: options.audit } : {}),
+    // The host decides: a trail (main.ts builds the gate's own, so the sample can also audit outbound calls with it), or none.
+    audit: options.audit ?? false,
     ...(kyaos ? { kyaos } : {}),
     ...(options.onServerError ? { onServerError: options.onServerError } : {}),
+    // This sample serves its own discovery document (`wellKnown`, from the environment), so the gate serves none.
+    wellKnown: false,
   });
 
   const identity = options.identity ? serveIdentity(options.identity) : undefined;

@@ -1,6 +1,7 @@
 // KYA-OS story F-3: `helix init`, `helix activate` and `helix custody take` against a local stand-in for the Helix API and an owner's domain.
 process.env['HELIX_OUTBOUND_DEVELOPMENT'] = '1';
 
+import { nextSteps } from '../src/commands/init.js';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -90,6 +91,16 @@ function seedFrom(envFile: string): string {
   return /HELIX_SIGNING_KEY=([0-9a-f]{64})/.exec(envFile)![1]!;
 }
 
+describe('nextSteps', () => {
+  it('names the key variable in the code line when it is not the default', () => {
+    expect(nextSteps('/x/signing-key.env').join('\n')).toContain('await EnvSigner.fromEnv();');
+    const custom = nextSteps('/x/signing-key.env', 'AGENT_KEY').join('\n');
+    expect(custom).toContain("EnvSigner.fromEnv({ envVar: 'AGENT_KEY' })");
+    expect(custom).toContain('EnvSigner.from_env(env_var="AGENT_KEY")');
+    expect(custom).toContain('HELIX_AGENT_DID and AGENT_KEY');
+  });
+});
+
 describe('helix init', () => {
   it('Helix hosting: enrolls with only the public key, writes the four files, and reports active', async () => {
     mode = { didHosting: 'helix', did: `did:web:${host}:acme:bot` };
@@ -105,6 +116,15 @@ describe('helix init', () => {
     expect(JSON.parse(await readFile(join(out, 'did.json'), 'utf8')).id).toBe(mode.did);
     expect(stdout.join('\n')).toMatch(/active/);
     expect(stdout.join('\n')).toMatch(/custody: self/);
+    // The key file holds just the two variables the SDK reads, and init says what to do with it.
+    const envFile = await readFile(join(out, 'signing-key.env'), 'utf8');
+    expect(envFile.split('\n').filter((line) => line !== '' && !line.startsWith('#')).map((line) => line.split('=')[0])).toEqual(['HELIX_AGENT_DID', 'HELIX_SIGNING_KEY']);
+    expect(envFile).toContain(`HELIX_AGENT_DID=${mode.did}`);
+    const printed = stdout.join('\n');
+    expect(printed).toContain('Next steps:');
+    expect(printed).toContain(`${join(out, 'signing-key.env')} is secret`);
+    expect(printed).toContain(`set -a; . ${join(out, 'signing-key.env')}; set +a`);
+    expect(printed).toContain('await EnvSigner.fromEnv()');
   });
 
   it('own hosting: pending until published, then helix activate checks the domain and activates', async () => {

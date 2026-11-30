@@ -4,7 +4,7 @@
 // Story L3-H in the sample: the challenge's consent page is Helix's when KYAOS_HELIX_CONSENT_URL is set.
 import { describe, expect, it, vi } from 'vitest';
 import { generateKeyPair, kyaos } from '@helixid/sdk-js';
-import { consentFromSettings, describeConsent, readConsentSettings } from '../src/consent-env.js';
+import { consentFromSettings, describeConsent, readConsentSettings, requireConsentFor } from '../src/consent-env.js';
 
 const SERVICE = 'did:web:shop.example:services:aa';
 const AGENT = 'did:web:helix.example:agents:bb';
@@ -15,22 +15,21 @@ describe('readConsentSettings', () => {
     expect(() => readConsentSettings({ KYAOS_CONSENT_USER: 'u' })).toThrow('KYAOS_CONSENT_USER needs KYAOS_HELIX_CONSENT_URL');
   });
 
-  it('reads the URL, the window, the hop lifetime, the demo user and the branding', () => {
+  it('reads the URL, the window, the demo user and the branding', () => {
     expect(readConsentSettings({ KYAOS_HELIX_CONSENT_URL: 'https://helix.example/' })).toEqual({ helixUrl: 'https://helix.example', windowSeconds: 86_400 });
     expect(
       readConsentSettings({
         KYAOS_HELIX_CONSENT_URL: 'http://127.0.0.1:3000',
         KYAOS_CONSENT_WINDOW_SECONDS: '600',
-        KYAOS_CONSENT_HOP_LIFETIME_SECONDS: '60',
         KYAOS_CONSENT_USER: ' user-1 ',
         KYAOS_CONSENT_SERVICE_NAME: 'Orders',
       }),
-    ).toEqual({ helixUrl: 'http://127.0.0.1:3000', windowSeconds: 600, hopLifetimeSeconds: 60, demoUser: 'user-1', serviceName: 'Orders' });
+    ).toEqual({ helixUrl: 'http://127.0.0.1:3000', windowSeconds: 600, demoUser: 'user-1', serviceName: 'Orders' });
     for (const env of [
       { KYAOS_HELIX_CONSENT_URL: 'not a url' },
       { KYAOS_HELIX_CONSENT_URL: 'ftp://helix.example' },
       { KYAOS_HELIX_CONSENT_URL: 'https://helix.example', KYAOS_CONSENT_WINDOW_SECONDS: '0' },
-      { KYAOS_HELIX_CONSENT_URL: 'https://helix.example', KYAOS_CONSENT_HOP_LIFETIME_SECONDS: '1.5' },
+      { KYAOS_HELIX_CONSENT_URL: 'https://helix.example', KYAOS_CONSENT_WINDOW_SECONDS: '1.5' },
     ]) {
       expect(() => readConsentSettings(env)).toThrow();
     }
@@ -38,7 +37,7 @@ describe('readConsentSettings', () => {
 
   it('describes itself', () => {
     expect(describeConsent(undefined)).toMatch(/off/);
-    expect(describeConsent({ helixUrl: 'https://h', windowSeconds: 60, hopLifetimeSeconds: 10, demoUser: 'u' })).toBe('Helix https://h, window 60 s, hops 10 s, demo user u');
+    expect(describeConsent({ helixUrl: 'https://h', windowSeconds: 60, demoUser: 'u' })).toBe('Helix https://h, window 60 s, demo user u');
     expect(describeConsent({ helixUrl: 'https://h', windowSeconds: 60 })).toBe('Helix https://h, window 60 s');
   });
 });
@@ -54,7 +53,7 @@ describe('consentFromSettings', () => {
     });
     const verify = vi.fn(async () => ({ ok: true, agentDid: AGENT, effectiveScopes: ['orders:read'], reasons: [] }) as never);
     const holder: { verifier?: { verify: typeof verify } } = {};
-    const consent = consentFromSettings({ helixUrl: 'https://helix.example', windowSeconds: 60, hopLifetimeSeconds: 10, demoUser: 'demo', serviceName: 'Orders' }, SERVICE, signer, () => holder.verifier);
+    const consent = consentFromSettings({ helixUrl: 'https://helix.example', windowSeconds: 60, demoUser: 'demo', serviceName: 'Orders' }, SERVICE, signer, () => holder.verifier);
     const context = { agentDid: AGENT, tool: 'list_orders', scopes: ['orders:read'] };
     expect(await consent.authorizationUrl(context, { ...context })).toBe('https://helix.example/consent/x');
     await consent.authorizationUrl(context, { ...context, oauthSubject: 'alice' });
@@ -68,5 +67,17 @@ describe('consentFromSettings', () => {
     const bare = consentFromSettings({ helixUrl: 'https://helix.example', windowSeconds: 60 }, SERVICE, signer, () => holder.verifier);
     await bare.authorizationUrl(context, { ...context, oauthSubject: 'bob' });
     fetchMock.mockRestore();
+  });
+});
+
+describe('requireConsentFor', () => {
+  it("keeps every tool out of the agent's own authority, and keeps the other per-tool settings", () => {
+    expect(requireConsentFor(undefined, ['lookup_order', 'cancel_order'])).toEqual({
+      lookup_order: { requireDelegation: true },
+      cancel_order: { requireDelegation: true },
+    });
+    expect(requireConsentFor({ lookup_order: { minimumLevel: 'L2' } }, ['lookup_order'])).toEqual({
+      lookup_order: { minimumLevel: 'L2', requireDelegation: true },
+    });
   });
 });

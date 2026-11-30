@@ -60,8 +60,11 @@ export function hop(env: FixtureEnvironment, label: string, spec: HopSpec): Reco
   });
 }
 
-/** The attested agent card of the fixture, re-issued for `did`: one Helix attestation per capability on the Helix list from index 5. */
-export function cardFor(env: FixtureEnvironment, did: string, capabilities: string[], responsibleParty?: string): Record<string, unknown> {
+/**
+ * The attested agent card of the fixture, re-issued for `did`: one Helix attestation per capability on the Helix list
+ * from index 5, each naming `maxDelegationDepth` when it is given (the agent's delegation depth limit).
+ */
+export function cardFor(env: FixtureEnvironment, did: string, capabilities: string[], responsibleParty?: string, maxDelegationDepth?: number): Record<string, unknown> {
   const template = env.cards['attested'] as Record<string, unknown>;
   const helix = env.keys['helix']!.did;
   return {
@@ -80,7 +83,7 @@ export function cardFor(env: FixtureEnvironment, did: string, capabilities: stri
             issuer: helix,
             validFrom: '2026-01-01T00:00:00Z',
             validUntil: '2026-12-31T00:00:00Z',
-            credentialSubject: { id: did, capability },
+            credentialSubject: { id: did, capability, ...(maxDelegationDepth === undefined ? {} : { maxDelegationDepth }) },
             credentialStatus: {
               id: `https://helix.example/status/1#${5 + index}`,
               type: 'BitstringStatusListEntry',

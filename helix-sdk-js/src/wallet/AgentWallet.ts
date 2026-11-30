@@ -7,14 +7,7 @@ import {
 import { derivePublicKey, generateKeyPair, signData } from '../core/keys.js';
 import type { ServiceEndpoint } from '../core/did.js';
 import type { SignedVC } from '../core/schemas/vc.js';
-import type { DelegationGrantVC } from '../core/schemas/delegation-grant.js';
 import type { HelixClient } from '../client/HelixClient.js';
-import { AUDIT_BINDING_MCP, AuditTrail, pairwiseDid, publicDid } from '../audit/index.js';
-
-/** Same detection the grant schema's `superRefine` uses. */
-function isDelegationGrantVC(vc: SignedVC): vc is SignedVC<DelegationGrantVC> {
-  return Array.isArray(vc.type) && vc.type.includes('DelegationGrantCredential');
-}
 
 export interface WalletData {
   did: string;
@@ -174,7 +167,6 @@ export interface AgentWalletOptions {
 export class AgentWallet {
   private readonly clientInstance: HelixClient | undefined;
   /** The wallet's audit source, built on first use (one source sequence per wallet instance). */
-  private auditTrail: AuditTrail | undefined;
   private privateKeyHex: string | undefined;
   private publicKeyHex: string | undefined;
   private didValue: string | undefined;
@@ -367,7 +359,6 @@ export class AgentWallet {
       }
       this.walletCredentials = [...this.walletCredentials, AgentWallet.credentialFromVC(vc.id, vc)];
       await this.saveCurrent();
-      await this.recordConsentGrant(vc);
       return;
     }
     if (!vcJson || !filePath || !passphrase) {
@@ -386,41 +377,6 @@ export class AgentWallet {
       resolvedPassphrase,
       filePath,
     );
-  }
-
-  /**
-   * Records `consent.approved` (KYA-OS AAP-1) when the credential just stored
-   * is an SP-issued delegation grant (spec §2a): the agent is the actor, the
-   * user the responsible party, the issuing service the resource, and the
-   * grant id the consent reference. Runs after the wallet write has already
-   * succeeded and swallows everything: a wallet with no client attached, an API
-   * that is down, or a grant with unexpected fields must all leave the stored
-   * credential untouched and the caller none the wiser.
-   */
-  private async recordConsentGrant(vc: SignedVC): Promise<void> {
-    if (!this.clientInstance || !isDelegationGrantVC(vc)) return;
-    try {
-      const subject = vc.credentialSubject;
-      const agent = pairwiseDid(subject.id);
-      this.auditTrail ??= new AuditTrail({
-        sink: this.clientInstance.auditSink(),
-        sourceId: `helix-sdk-js:${subject.id}`,
-        producer: agent,
-        tenantRef: agent,
-        binding: AUDIT_BINDING_MCP,
-      });
-      await this.auditTrail.record({
-        eventType: 'consent.approved',
-        actor: agent,
-        ...(subject.userDid !== undefined ? { responsibleParty: publicDid(subject.userDid) } : {}),
-        ...(vc.issuer !== undefined ? { resource: publicDid(vc.issuer) } : {}),
-        action: { category: 'consent' },
-        outcome: 'succeeded',
-        details: { family: 'consent', phase: 'approved', consentRef: vc.id },
-      });
-    } catch {
-      // Best-effort: the grant is already in the wallet.
-    }
   }
 
   async updateCredential(
@@ -513,13 +469,13 @@ export class AgentWallet {
 
   /**
    * Loads an existing wallet file -- an issuer/SP wallet written by
-   * `helix did create`, not an agent's: agents hold no keys since agent
-   * self-custody was retired (see HelixClient.onboardAgent()). There is
-   * deliberately no create(); generating a fresh local keypair for a new
-   * identity was the self-custody onboarding path.
+   * `helix did create`, not an agent's. An agent that holds its own key
+   * keeps it where `helix init` put it and signs through `EnvSigner`; an
+   * agent with a Helix-held key signs through `HelixCustodialSigner`. There
+   * is deliberately no create().
    *
-   * `client` is optional and only used for best-effort audit emission (e.g.
-   * `CONSENT_GRANTED`). Wallets loaded without one behave exactly as before.
+   * `client` is optional and only used by the DID methods (`createDID`,
+   * service endpoints, deactivation).
    */
   static async load(
     walletPath: string,

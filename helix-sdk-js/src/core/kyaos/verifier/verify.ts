@@ -51,7 +51,7 @@
  */
 
 import type { DidResolver, Ed25519PublicJwk } from '../jws.js';
-import { checkCapabilities, deriveConformanceLevel, type CapabilityCheck, type CardCapability, type ConformanceLevel } from './attestation.js';
+import { checkCapabilities, deriveConformanceLevel, type CapabilityCheck, type CapabilityCheckResult, type CardCapability, type ConformanceLevel } from './attestation.js';
 import { validateEntityCard, type EntityCard } from './card.js';
 import { ReasonCodes, type ReasonCode } from './codes.js';
 import {
@@ -59,6 +59,8 @@ import {
   deriveEffectiveScopes,
   evaluateDelegationChainRules,
   isTrustedIssuer,
+  linkOriginProblems,
+  type LinkIssuerType,
   type SignedDelegationHop,
   type TrustedIssuers,
 } from './credentials.js';
@@ -148,6 +150,16 @@ export interface VerifierOptions {
   allowOwnAuthority?: boolean | undefined;
   /** The scopes own authority may grant, in place of `catalog`; a call with a chain still uses `catalog`. */
   ownAuthorityCatalog?: readonly string[] | undefined;
+  /**
+   * Whether every link must say who the chain acts on behalf of
+   * (`credentialSubject.onBehalfOf` and `issuerType`; Harish, 2026-11-28).
+   * Default false: the fields are checked wherever a link carries them (they
+   * must agree with the chain, and the first link's issuer must be what it
+   * says: a user with no agent card, or an agent with one that is not
+   * revoked and holds every scope the link hands on), and a link without
+   * them is read as before. True refuses a link without them.
+   */
+  requireLinkOrigin?: boolean | undefined;
 }
 
 export interface ChainSummary {
@@ -159,6 +171,10 @@ export interface ChainSummary {
   allowedAction: string[];
   /** True when every hop's status was read live. */
   fresh: boolean;
+  /** Who the chain acts on behalf of, when its links say: the issuer of the first link. */
+  onBehalfOf?: string | undefined;
+  /** What started the chain, when its first link says: a `user` (consent) or an `agent` (hand-off). */
+  startedBy?: LinkIssuerType | undefined;
 }
 
 export interface VerifierResult {
@@ -247,6 +263,206 @@ function missingSeams(seams: VerifierSeams, refusals: Refusals): void {
   }
 }
 
+/** What a status read needs besides the entry (see `RevocationChecker`). */
+type StatusReadContext = Parameters<RevocationChecker>[1];
+
+/**
+ * The verdict on a card's own `revocation` entry: read as each DID that may
+ * keep its list ({@link cardListIssuers}) until one of them signed it. A
+ * checker that throws reads as revoked (`status_unavailable`).
+ */
+async function cardRevocationVerdict(
+  card: EntityCard,
+  did: string,
+  checker: RevocationChecker,
+  resolveDid: DidResolver | undefined,
+  context: StatusReadContext,
+): Promise<RevocationVerdict> {
+  const entry = { type: 'BitstringStatusListEntry', statusPurpose: 'revocation', ...card.revocation } as RevocationSubject['credentialStatus'];
+  let verdict: RevocationVerdict = { revoked: true, fresh: false, code: ReasonCodes.STATUS_UNAVAILABLE, message: 'the revocation check did not run' };
+  // One controller is the rule; a document naming several is read for each until one of them signed the list.
+  for (const issuer of await cardListIssuers(did, resolveDid)) {
+    try {
+      verdict = await checker({ issuer, credentialStatus: entry }, context);
+    } catch (error) {
+      verdict = { revoked: true, fresh: false, code: ReasonCodes.STATUS_UNAVAILABLE, message: `the revocation check failed: ${(error as Error).message}` };
+    }
+    if (!verdict.revoked || verdict.code !== ReasonCodes.STATUS_LIST_MISMATCH) break;
+  }
+  return verdict;
+}
+
+interface ChainStart {
+  refusal?: { code: ReasonCode; message: string };
+  /** The starting agent's verified capabilities; undefined when a user started the chain. */
+  scopes?: readonly string[];
+  /** The starting agent's delegation depth limit, when it is an agent and names one. */
+  maxDelegationDepth?: number;
+  fresh: boolean;
+}
+
+/** How a refusal names an agent that signed a link: the starting agent, or the one that signed hop `n`. */
+interface SignerLabels {
+  /** "the starting agent" or "the agent that signed hop 2". */
+  who: string;
+  /** "the first link" or "hop 2". */
+  link: string;
+}
+
+type SigningAgent = { refusal: { code: ReasonCode; message: string } } | { card: EntityCard; check: CapabilityCheckResult; fresh: boolean };
+
+/**
+ * An agent that signed a link, read from its card: it publishes one, the card
+ * is its own and an agent's, it is not revoked, and its base visas
+ * (attestations) verify. The caller then checks what it needs: the scopes the
+ * link hands on, the depth limit.
+ */
+async function readSigningAgent(
+  did: string,
+  labels: SignerLabels,
+  seams: VerifierSeams,
+  options: VerifierOptions,
+  read: { now: number; reads: Map<string, StatusListRead>; scopes: readonly string[] },
+  card?: unknown,
+): Promise<SigningAgent> {
+  const refuse = (code: ReasonCode, message: string): SigningAgent => ({ refusal: { code, message } });
+  let value = card;
+  if (value === undefined) {
+    if (typeof seams.resolveCard !== 'function') {
+      return refuse(ReasonCodes.CARD_UNRESOLVABLE, `no resolveCard seam: whether ${labels.link}'s issuer ${did} is an agent cannot be read`);
+    }
+    try {
+      value = await seams.resolveCard(did);
+    } catch (error) {
+      return refuse(ReasonCodes.CARD_UNRESOLVABLE, `the card of ${labels.link}'s issuer ${did} could not be read: ${(error as Error).message}`);
+    }
+  }
+  if (value === undefined || value === null) return refuse(ReasonCodes.LINK_ORIGIN_MISMATCH, `${labels.link} says an agent issued it, but ${did} publishes no Entity Card`);
+  const problems = validateEntityCard(value);
+  if (problems.length > 0) return refuse(ReasonCodes.CARD_MALFORMED, `${labels.who}'s card: ${problems.join('; ')}`);
+  const agentCard = value as EntityCard;
+  if (agentCard.id !== did) return refuse(ReasonCodes.CARD_SUBJECT_MISMATCH, `${labels.who}'s card is ${agentCard.id}'s, not ${did}'s`);
+  if (agentCard.entityType !== 'agent') return refuse(ReasonCodes.LINK_ORIGIN_MISMATCH, `${labels.link} says an agent issued it, but ${did} is a ${String(agentCard.entityType)}`);
+  const context = { now: read.now, scopes: read.scopes, reads: read.reads, ...(options.liveStatus === true ? { live: true } : {}) };
+  let fresh = true;
+  if (agentCard.revocation !== undefined) {
+    const checker = revocationSeam(seams, options);
+    if (checker === undefined) return refuse(ReasonCodes.STATUS_SEAM_MISSING, `no fetchStatusList seam: ${labels.who}'s revocation entry cannot be read`);
+    const verdict = await cardRevocationVerdict(agentCard, did, checker, seams.resolveDid, context);
+    if (verdict.revoked) return refuse(verdict.code ?? ReasonCodes.STATUS_REVOKED, `${labels.who} ${did}: ${verdict.message ?? 'revoked'}`);
+    fresh = verdict.fresh;
+  }
+  const check = await checkCapabilities((Array.isArray(agentCard.capabilities) ? agentCard.capabilities : []) as CardCapability[], seams.resolveDid!, {
+    subjectDid: did,
+    trustedIssuers: seams.trustedIssuers ?? '*',
+    now: read.now,
+    maxClockSkewMs: options.maxClockSkewMs,
+    fetchStatusList: seams.fetchStatusList,
+    checkRevocation: revocationSeam(seams, options),
+    scopes: read.scopes,
+    reads: read.reads,
+    ...(options.liveStatus === true ? { liveStatus: true } : {}),
+  });
+  return { card: agentCard, check, fresh: fresh && check.fresh };
+}
+
+/**
+ * The first link's issuer against what the link says it is (Harish,
+ * 2026-11-28). A `user` publishes no agent card. An `agent` publishes one,
+ * is not revoked, and holds every scope the link hands on: a hand-off gives
+ * nothing the starting agent does not have itself.
+ */
+async function checkChainStart(
+  root: SignedDelegationHop,
+  startedBy: LinkIssuerType,
+  seams: VerifierSeams,
+  options: VerifierOptions,
+  read: { now: number; reads: Map<string, StatusListRead>; scopes: readonly string[] },
+): Promise<ChainStart> {
+  const starter = root.issuer;
+  const refuse = (code: ReasonCode, message: string): ChainStart => ({ refusal: { code, message }, fresh: false });
+  if (typeof seams.resolveCard !== 'function') {
+    // A did:key has no DID document to anchor a card to: with no card seam, a user's did:key is taken as a user.
+    if (startedBy === 'user' && starter.startsWith('did:key:')) return { fresh: true };
+    return refuse(ReasonCodes.CARD_UNRESOLVABLE, `no resolveCard seam: whether the first link's issuer ${starter} is ${startedBy === 'user' ? 'a user' : 'an agent'} cannot be read`);
+  }
+  let value: unknown;
+  try {
+    value = await seams.resolveCard(starter);
+  } catch (error) {
+    return refuse(ReasonCodes.CARD_UNRESOLVABLE, `the card of the first link's issuer ${starter} could not be read: ${(error as Error).message}`);
+  }
+  const published = value !== undefined && value !== null;
+  if (startedBy === 'user') {
+    return published ? refuse(ReasonCodes.LINK_ORIGIN_MISMATCH, `the first link says a user issued it, but ${starter} publishes an Entity Card`) : { fresh: true };
+  }
+  const agent = await readSigningAgent(starter, { who: 'the starting agent', link: 'the first link' }, seams, options, read, value ?? null);
+  if ('refusal' in agent) return { refusal: agent.refusal, fresh: false };
+  const missing = root.credentialSubject.allowedAction.filter((scope) => !agent.check.verified.includes(scope));
+  if (missing.length > 0) {
+    return refuse(ReasonCodes.STARTING_AGENT_UNAUTHORIZED, `the starting agent ${starter} does not hold ${missing.join(', ')}, which its link hands on`);
+  }
+  return {
+    scopes: agent.check.verified,
+    fresh: agent.fresh,
+    ...(agent.check.maxDelegationDepth === undefined ? {} : { maxDelegationDepth: agent.check.maxDelegationDepth }),
+  };
+}
+
+/**
+ * Every agent that signed a link of the chain (a link that says
+ * `issuerType: agent`) must allow the links below it (Harish, 2026-11-30):
+ * the smallest `maxDelegationDepth` among its base visas is how many links
+ * may sit below it. An agent whose limit cannot be read is refused. The
+ * starting agent's limit is already in hand (`startLimit`); the others are
+ * read from their cards.
+ */
+async function checkDelegationDepth(
+  chain: readonly SignedDelegationHop[],
+  startLimit: { checked: boolean; limit?: number },
+  seams: VerifierSeams,
+  options: VerifierOptions,
+  read: { now: number; reads: Map<string, StatusListRead>; scopes: readonly string[] },
+): Promise<{ code: ReasonCode; message: string } | undefined> {
+  for (const [index, link] of chain.entries()) {
+    if (link.credentialSubject.issuerType !== 'agent') continue;
+    const below = chain.length - index;
+    let limit: number | undefined;
+    if (index === 0 && startLimit.checked) {
+      limit = startLimit.limit;
+    } else {
+      const agent = await readSigningAgent(link.issuer, { who: `the agent that signed hop ${index}`, link: `hop ${index}` }, seams, options, read);
+      if ('refusal' in agent) return agent.refusal;
+      limit = agent.check.maxDelegationDepth;
+    }
+    if (limit === undefined) {
+      return { code: ReasonCodes.DELEGATION_DEPTH_UNKNOWN, message: `${link.issuer}, which signed hop ${index}, names no delegation depth limit in its base visas` };
+    }
+    if (below > limit) {
+      return { code: ReasonCodes.DELEGATION_DEPTH_EXCEEDED, message: `${link.issuer} allows ${limit} link(s) below it; hop ${index} puts ${below} below it` };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Who issued the identity credential behind an agent's card, and so keeps
+ * the list its `revocation` entry names: the top-level `controller` of the
+ * agent's DID document (its account's DID; one DID, or each of several), and
+ * the agent's own DID when the document names none or cannot be read.
+ */
+export async function cardListIssuers(agentDid: string, resolveDid: DidResolver | undefined): Promise<string[]> {
+  if (typeof resolveDid !== 'function') return [agentDid];
+  let controller: unknown;
+  try {
+    controller = (await resolveDid(agentDid))?.['controller'];
+  } catch {
+    return [agentDid];
+  }
+  const named = (Array.isArray(controller) ? controller : [controller]).filter((did): did is string => typeof did === 'string' && did.startsWith('did:'));
+  return named.length > 0 ? [...new Set(named)] : [agentDid];
+}
+
 /**
  * Verifies `input` with `seams` under `options`. Never throws for a bad
  * input: every refusal is a reason code in the result. Throws only for a
@@ -312,6 +528,9 @@ export async function verify(input: VerifierInput, seams: VerifierSeams, options
   // 6. The chain: local rules first (§11.4 steps 1 to 4, 6), then each hop's proof (step 5), then status (step 7).
   let chainSummary: ChainSummary = { ...NO_CHAIN };
   let leafAllowedAction: string[] = [];
+  /** The verified capabilities of the agent that started the chain, when an agent did: the scopes are intersected with them. */
+  let startingAgentScopes: readonly string[] | undefined;
+  let startingAgentLimit: number | undefined;
   let chainFresh = true;
   if (hops !== undefined) {
     const evaluation = evaluateDelegationChainRules(hops, {
@@ -373,6 +592,38 @@ export async function verify(input: VerifierInput, seams: VerifierSeams, options
     chainFresh = revocation.fresh;
     chainSummary = { ...chainSummary, fresh: chainFresh };
     leafAllowedAction = evaluation.allowedAction;
+
+    // 6b. Who the chain acts on behalf of (Harish, 2026-11-28): each link's onBehalfOf and issuerType
+    //     against the chain itself, then the first link's issuer against what it says it is.
+    const originProblems = linkOriginProblems(chain, options.requireLinkOrigin === true);
+    if (originProblems.length > 0) {
+      for (const problem of originProblems) refusals.add(ReasonCodes.LINK_ORIGIN_MISMATCH, problem);
+      return refused(refusals, chainSummary, proved);
+    }
+    const startedBy = root.credentialSubject.issuerType;
+    if (startedBy !== undefined) {
+      chainSummary = { ...chainSummary, onBehalfOf: root.issuer, startedBy };
+      const start = await checkChainStart(root, startedBy, seams, options, { now, reads, scopes: requestScopes(options, evaluation.allowedAction) });
+      if (start.refusal !== undefined) {
+        refusals.add(start.refusal.code, start.refusal.message);
+        return refused(refusals, chainSummary, proved);
+      }
+      startingAgentScopes = start.scopes;
+      startingAgentLimit = start.maxDelegationDepth;
+      chainFresh = chainFresh && start.fresh;
+      chainSummary = { ...chainSummary, fresh: chainFresh };
+    }
+    const depth = await checkDelegationDepth(
+      chain,
+      { checked: startedBy === 'agent', ...(startingAgentLimit === undefined ? {} : { limit: startingAgentLimit }) },
+      seams,
+      options,
+      { now, reads, scopes: requestScopes(options, evaluation.allowedAction) },
+    );
+    if (depth !== undefined) {
+      refusals.add(depth.code, depth.message);
+      return refused(refusals, chainSummary, proved);
+    }
   }
 
   // 7. The card: its shape, the responsibleParty gate (§10.2) and its attestations (§9.2).
@@ -405,8 +656,10 @@ export async function verify(input: VerifierInput, seams: VerifierSeams, options
     }
   }
   // The card's own revocation entry (SPEC-ENTITY-CARD §10.3; Cleanup, Harish's pick A): a revoked
-  // agent is refused. The list's keeper is the card's DID unless the configuration binds the URL
-  // (statusListIssuers) to another issuer, as a Helix card's list is bound to Helix.
+  // agent is refused. The entry is the agent's identity credential's, which its account issues
+  // (Harish, 2026-11-28): the list is kept by the controller the agent's DID document names, and
+  // by the agent's own DID when the document names none. A configured binding (statusListIssuers)
+  // still decides first.
   let cardFresh = true;
   if (card?.revocation !== undefined) {
     const checker = revocationSeam(seams, options);
@@ -414,18 +667,12 @@ export async function verify(input: VerifierInput, seams: VerifierSeams, options
       refusals.add(ReasonCodes.STATUS_SEAM_MISSING, "no fetchStatusList seam: the card's revocation entry cannot be read");
       return refused(refusals, chainSummary, proved);
     }
-    const entry = { type: 'BitstringStatusListEntry', statusPurpose: 'revocation', ...card.revocation } as RevocationSubject['credentialStatus'];
-    let verdict: RevocationVerdict;
-    try {
-      verdict = await checker({ issuer: card.id, credentialStatus: entry }, {
-        now,
-        scopes: requestScopes(options, leafAllowedAction),
-        reads,
-        ...(options.liveStatus === true ? { live: true } : {}),
-      });
-    } catch (error) {
-      verdict = { revoked: true, fresh: false, code: ReasonCodes.STATUS_UNAVAILABLE, message: `the revocation check failed: ${(error as Error).message}` };
-    }
+    const verdict = await cardRevocationVerdict(card, agentDid, checker, seams.resolveDid, {
+      now,
+      scopes: requestScopes(options, leafAllowedAction),
+      reads,
+      ...(options.liveStatus === true ? { live: true } : {}),
+    });
     if (verdict.revoked) {
       refusals.add(verdict.code ?? ReasonCodes.STATUS_REVOKED, `the card's revocation entry: ${verdict.message ?? 'revoked'}`);
       return refused(refusals, chainSummary, proved);
@@ -453,9 +700,11 @@ export async function verify(input: VerifierInput, seams: VerifierSeams, options
   // 8. Authority and level (story F-1 point 4; §9.4): the proof floor holds only when a proof verified.
   // Own authority (allowOwnAuthority): no chain, a proven key and a card that names no responsible party.
   const ownAuthority = options.allowOwnAuthority === true && hops === undefined && proofDid !== undefined && card !== undefined && card.responsibleParty === undefined;
-  const effectiveScopes = ownAuthority
+  const derivedScopes = ownAuthority
     ? deriveEffectiveScopes(capabilities.verified, options.ownAuthorityCatalog ?? options.catalog ?? [], options.ownAuthorityCatalog ?? options.catalog ?? [])
     : deriveEffectiveScopes(capabilities.verified, leafAllowedAction, options.catalog ?? leafAllowedAction);
+  // A hand-off cannot give more than the agent that started it holds.
+  const effectiveScopes = startingAgentScopes === undefined ? derivedScopes : derivedScopes.filter((scope) => startingAgentScopes!.includes(scope));
   const fresh = chainFresh && capabilitiesFresh && cardFresh;
   const proofFloor = proofDid !== undefined;
   const level = deriveConformanceLevel(capabilities, proofFloor, fresh);

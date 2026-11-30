@@ -10,13 +10,15 @@
  *
  * `createHelixAuditDelivery` is the sink an `McpAuditTrail` reports through:
  * submissions to the HelixID recorder (`POST /v1/audit/submissions`) under
- * `audit.delivery`, which is `required` by default, `buffered` with a
- * durable outbox directory (an ephemeral outbox is refused at startup), or
- * `best-effort` only with AAP-1 accepted explicitly.
+ * `audit.delivery`, which is `best-effort` by default (a failed write is a
+ * warning and the tool call runs), `required` (fail closed), or `buffered`
+ * with a durable outbox directory (an ephemeral outbox is refused at
+ * startup). The gate builds its own (`./gate-audit.ts`); use this one for a
+ * trail of your own.
  *
  * `runAuditedTool` wraps one tool handler: the intent event
- * (`tool.call.started`) must be receipted before the handler runs, so in
- * `required` mode a failed intent append answers `audit_delivery_failed` and
+ * (`tool.call.started`) is recorded before the handler runs. In `required`
+ * mode a failed intent append answers `audit_delivery_failed` and
  * the handler never runs; a terminal append (`tool.call.completed`) that
  * fails after the handler ran returns the handler's result marked degraded
  * (`_meta["org.kya-os/audit"] = { status: "degraded", reason }`, `isError`),
@@ -127,16 +129,14 @@ export function auditToolHandlers<S extends ToolRegistrar>(server: S, call: Tool
 export interface HelixAuditDeliveryOptions {
   /** HelixID API base URL (pass your own; there is no default). */
   baseUrl: string;
-  /** Admin or account API key, sent as the bearer token. */
+  /** The service's API key (hosted HelixID), or a self-hosted server's admin key, sent as the bearer token. */
   apiKey: string;
-  /** `required` (default), `buffered` or `best-effort`. */
+  /** `best-effort` (default: warn and run), `required` (fail closed) or `buffered`. */
   delivery?: AuditDeliveryMode;
   /** `buffered`: the durable outbox directory. */
   outboxDir?: string;
   /** `buffered`: an outbox of your own; `'memory'` asks for the ephemeral one, which buffered delivery refuses. */
   outbox?: AuditOutboxProvider | 'memory';
-  /** `best-effort` only: the operator accepts AAP-1 (capture only). */
-  acceptAap1?: boolean;
   /** `buffered`: how often pending items are delivered; default 1000 ms. */
   flushIntervalMs?: number;
   ledgerId?: string;
@@ -148,8 +148,9 @@ export interface HelixAuditDeliveryOptions {
 
 /**
  * The delivery sink for a Helix-recorded MCP server. Misconfiguration
- * (buffered without a durable outbox, best-effort without accepting AAP-1)
- * throws here, at startup. A buffered sink starts flushing on its interval.
+ * (buffered without a durable outbox) throws here, at startup. A buffered
+ * sink starts flushing on its interval. In `best-effort` mode a failed write
+ * is a console warning unless `onDeliveryFailure` is given.
  */
 export function createHelixAuditDelivery(options: HelixAuditDeliveryOptions): AuditDeliverySink {
   const outbox =
@@ -163,9 +164,8 @@ export function createHelixAuditDelivery(options: HelixAuditDeliveryOptions): Au
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
     }),
-    delivery: options.delivery ?? 'required',
+    ...(options.delivery !== undefined ? { delivery: options.delivery } : {}),
     ...(outbox !== undefined ? { outbox } : {}),
-    ...(options.acceptAap1 !== undefined ? { acceptAap1: options.acceptAap1 } : {}),
     ...(options.ledgerId !== undefined ? { ledgerId: options.ledgerId } : {}),
     ...(options.onDeliveryFailure !== undefined ? { onDeliveryFailure: options.onDeliveryFailure } : {}),
   });

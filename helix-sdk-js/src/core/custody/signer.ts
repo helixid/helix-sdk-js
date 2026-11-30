@@ -28,6 +28,8 @@
 import * as ed25519 from '@noble/ed25519';
 import { derivePublicKey, normalizeEd25519PrivateKey } from '../keys.js';
 import { defaultKidFragment } from '../kyaos/signer.js';
+import type { JwsDidDocument } from '../kyaos/jws.js';
+import { createDidResolver, ed25519KeysOf } from '../kyaos/verifier/resolve.js';
 
 export interface Signer {
   /** DID of the key's controller. */
@@ -39,6 +41,16 @@ export interface Signer {
 }
 
 export const DEFAULT_SIGNING_KEY_ENV_VAR = 'HELIX_SIGNING_KEY';
+/** The agent's DID: with `HELIX_SIGNING_KEY` (own key) or `HELIX_API_KEY` (key Helix holds), all an agent needs. */
+export const AGENT_DID_ENV_VAR = 'HELIX_AGENT_DID';
+
+/** `HELIX_AGENT_DID` from `env`, checked; `who` names the caller in the error. */
+export function agentDidFromEnv(env: Readonly<Record<string, string | undefined>>, who: string): string {
+  const did = env[AGENT_DID_ENV_VAR]?.trim();
+  if (did === undefined || did === '') throw new Error(`${who}: pass did, or set ${AGENT_DID_ENV_VAR}`);
+  if (!did.startsWith('did:')) throw new Error(`${who}: ${AGENT_DID_ENV_VAR} must be a DID`);
+  return did;
+}
 export const DEFAULT_KID_FRAGMENT = 'key-1';
 
 /**
@@ -62,8 +74,12 @@ export function verificationMethodOf(signer: Pick<Signer, 'did' | 'kid'>): strin
 }
 
 export interface EnvSignerOptions {
-  did: string;
-  /** Fragment or full verification-method id. Default `defaultKidFragment(did)`. */
+  /** The agent's DID. Default `HELIX_AGENT_DID` from `env`. */
+  did?: string;
+  /**
+   * Fragment or full verification-method id. Default `defaultKidFragment(did)`;
+   * {@link EnvSigner.fromEnv} finds it in the DID document instead.
+   */
   kid?: string;
   /** Variable holding the private key (raw 32-byte hex or PKCS8 seed hex). Default `HELIX_SIGNING_KEY`. */
   envVar?: string;
@@ -81,12 +97,39 @@ export class EnvSigner implements Signer {
   readonly #envVar: string;
   readonly #env: Readonly<Record<string, string | undefined>>;
 
-  constructor(options: EnvSignerOptions) {
-    if (typeof options.did !== 'string' || !options.did.startsWith('did:')) throw new Error('EnvSigner: did must be a DID');
-    this.did = options.did;
-    this.kid = kidFragment(options.did, options.kid);
+  constructor(options: EnvSignerOptions = {}) {
+    const env = options.env ?? process.env;
+    const did = options.did ?? agentDidFromEnv(env, 'EnvSigner');
+    if (typeof did !== 'string' || !did.startsWith('did:')) throw new Error('EnvSigner: did must be a DID');
+    this.did = did;
+    this.kid = kidFragment(did, options.kid);
     this.#envVar = options.envVar ?? DEFAULT_SIGNING_KEY_ENV_VAR;
-    this.#env = options.env ?? process.env;
+    this.#env = env;
+  }
+
+  /**
+   * The Signer of the agent the environment names: `HELIX_AGENT_DID` and
+   * `HELIX_SIGNING_KEY`, nothing else. There is no key id to set: the public
+   * half of the key is worked out here and the matching key is looked up in
+   * the agent's published DID document, once. Throws when the document
+   * cannot be read or publishes no matching key.
+   */
+  static async fromEnv(options: Omit<EnvSignerOptions, 'kid'> & { resolveDid?: ((did: string) => Promise<JwsDidDocument | null | undefined>) | undefined } = {}): Promise<EnvSigner> {
+    const draft = new EnvSigner(options);
+    const publicKey = Buffer.from(draft.publicKeyHex(), 'hex').toString('base64url');
+    const resolveDid = options.resolveDid ?? createDidResolver();
+    let document: JwsDidDocument | null | undefined;
+    try {
+      document = await resolveDid(draft.did);
+    } catch (error) {
+      throw new Error(`EnvSigner: the DID document of ${draft.did} could not be read: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (document === null || document === undefined) throw new Error(`EnvSigner: the DID document of ${draft.did} could not be read`);
+    const match = ed25519KeysOf(document).find((key) => key.x === publicKey);
+    if (match === undefined) {
+      throw new Error(`EnvSigner: the DID document of ${draft.did} publishes no key matching ${options.envVar ?? DEFAULT_SIGNING_KEY_ENV_VAR}`);
+    }
+    return new EnvSigner({ ...options, did: draft.did, kid: match.kid! });
   }
 
   async sign(data: Uint8Array): Promise<Uint8Array> {

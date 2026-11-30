@@ -2,17 +2,17 @@
 // Licensed under the Apache License, Version 2.0
 
 /**
- * The service's half of KYA-OS story L3-H in the middleware: the consent page
- * a `needs_authorization` challenge (story L3-E) points at is Helix's, and the
- * root of the agent's new chain is signed there by the user's own did:key.
+ * The service's half of user consent in the middleware: the consent page a
+ * `needs_authorization` challenge points at is Helix's, and the grant (the
+ * first link of the agent's chain) is signed there by the user's own
+ * did:key, for as long as the user chooses.
  *
  * - {@link createHelixConsent}`.authorizationUrl` is the challenge's
- *   `authorizationUrl` function: per challenge it builds the unsigned root
- *   DelegationCredential (`invoker` the agent, `invocationTarget` and
- *   `parentCapability` this service, `allowedAction` the tool's scopes,
- *   `validUntil` the end of the consented window), submits it to Helix in a
- *   request this service signs, and answers the consent page URL, which the
- *   challenge proof then covers.
+ *   `authorizationUrl` function: per challenge it builds the unsigned grant
+ *   (`invoker` the agent, `invocationTarget` and `parentCapability` this
+ *   service, `allowedAction` the tool's scopes, `validUntil` the longest the
+ *   user may allow), submits it to Helix in a request this service signs,
+ *   and answers the consent page URL, which the challenge proof then covers.
  * - {@link consentRetryAuthorizer} is the L3-E retry authorizer: the
  *   credential a retry carries (the signed root hop, or a chain) is verified
  *   in full by this service's local verifier (story F-2: signatures from the
@@ -20,7 +20,7 @@
  *   agent the resume token was issued to, and grants what the verifier
  *   derives. Completing consent alone never authorises a call.
  * - `withdraw(consentId)`: the user withdrew in this service's settings;
- *   Helix revokes the hops under the user's key.
+ *   Helix revokes that grant under the user's key (`consentId` is its id).
  *
  * The service never holds a key able to sign as a user.
  */
@@ -36,10 +36,12 @@ export interface HelixConsentOptions {
   serviceDid: string;
   /** This service's Signer (the one that signs its response proofs). */
   signer: kyaos.Signer;
-  /** How long the user consents for: the window each hop sits inside. */
+  /**
+   * The longest the user may allow. The user chooses this or less on the
+   * consent page, and the one grant Helix signs is valid exactly that long;
+   * it is never renewed.
+   */
   windowSeconds: number;
-  /** Each hop's lifetime inside the window, renewed by the agent without a click; omitted, one hop covers the window. */
-  hopLifetimeSeconds?: number | undefined;
   /**
    * This service's id for the user the agent acts for. Default: the caller's
    * OAuth subject. The service must know its user: an id taken from the agent's
@@ -87,7 +89,6 @@ export function createHelixConsent(options: HelixConsentOptions): HelixConsent {
           scopes: context.scopes,
           validUntil: new Date(now() + options.windowSeconds * 1000),
         }),
-        ...(options.hopLifetimeSeconds === undefined ? {} : { hopLifetimeSeconds: options.hopLifetimeSeconds }),
         ...(options.display === undefined ? {} : { display: options.display }),
         ...(options.returnUrl === undefined ? {} : { returnUrl: options.returnUrl }),
         ...(options.fetch === undefined ? {} : { fetch: options.fetch }),

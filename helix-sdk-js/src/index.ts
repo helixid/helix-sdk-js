@@ -94,7 +94,8 @@ export { getBit, buildStatusListCredential, createStatusList, type StatusListCre
 // KYA-OS auditability (story A-1, AAP-1 Recorded): typed producer events,
 // the trail that emits them, references, digests and the evidence vault. The
 // legacy `AuditEvents` catalog is gone; producers record typed events through
-// an `AuditTrail` and `HelixClient.auditSink()`.
+// an `AuditTrail` whose sink delivers to the recorder (`createAuditDelivery`,
+// `POST /v1/audit/submissions`).
 export * from './audit/index.js';
 
 // See the file comment in local-did-cache.ts -- an intentional no-op now
@@ -169,6 +170,9 @@ export {
 // agent runtime takes (a request proof: kyaos.verifier.signRequestProof), and the custody API client;
 // story C-E: rotateKey (a new self-custody key, only its public half registered).
 export * as custody from './core/custody/index.js';
+// The signing transport for the official MCP client: every tool call signed, consent handled inside.
+export { helixTransport, HelixTransport } from './core/kyaos/transport.js';
+export type { HelixTransportOptions } from './core/kyaos/transport.js';
 export { EnvSigner, HelixCustodialSigner, HelixCustodyClient, helixInit, activateAgent, checkOwnHosting, changeToSelfCustody, rotateKey, reissueHop, rotationProof } from './core/custody/index.js';
 export type { Signer, HelixInitOptions, HelixInitResult, HelixCustodialSignerOptions, KeyCustodyMode, DidHostingMode, CustodyLabel, RotateKeyOptions, HopReissueResult } from './core/custody/index.js';
 

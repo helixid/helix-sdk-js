@@ -30,6 +30,28 @@ function report(result: HelixInitResult): void {
   if (result.vcId) console.log(`Credential: ${result.vcId}`);
 }
 
+/** What to do next with the key file: which file is secret, and the one line that loads it. */
+export function nextSteps(signingKeyFile: string, envVar = 'HELIX_SIGNING_KEY'): string[] {
+  return [
+    '',
+    'Next steps:',
+    `  1. ${signingKeyFile} is secret: it holds the agent's private key. Keep it on this host, out of version control and out of logs.`,
+    `  2. It sets the two variables the SDK reads, HELIX_AGENT_DID and ${envVar}. Load it where the agent runs, for example:`,
+    `       set -a; . ${signingKeyFile}; set +a`,
+    ...(envVar === 'HELIX_SIGNING_KEY'
+      ? [
+          '  3. In code, nothing else to pass:',
+          '       const signer = await EnvSigner.fromEnv();            // @helixid/sdk-js',
+          '       signer = EnvSigner.from_env()                         # helix-sdk (Python)',
+        ]
+      : [
+          "  3. In code, name the key's variable:",
+          `       const signer = await EnvSigner.fromEnv({ envVar: '${envVar}' }); // @helixid/sdk-js`,
+          `       signer = EnvSigner.from_env(env_var="${envVar}")    # helix-sdk (Python)`,
+        ]),
+  ];
+}
+
 /**
  * `helix init` (KYA-OS story F-3): self-custody onboarding with an
  * enrollment token from the console. The key is generated here and never
@@ -53,6 +75,7 @@ export async function runInit(options: InitOptions): Promise<HelixInitResult> {
   }
   report(result);
   republishNotice(result);
+  for (const line of nextSteps(result.files.signingKey, result.envVar)) console.log(line);
   if (result.status === 'pending_resolution') {
     console.log('');
     console.log('Publish the two documents on your domain:');
@@ -120,4 +143,5 @@ export async function runCustodyTake(options: CustodyTakeOptions): Promise<void>
   console.log(`Previous key: ${result.previousKid}, in the DID document until ${result.retiresAt}${result.previousKeyShredded ? ', shredded in Helix' : ''}`);
   if (result.hopReissue.pending) console.log(`Hops:         not reissued (${result.hopReissue.note ?? 'story C-E'})`);
   if (result.publishRequired) console.log(`Publish the updated did.json and card.json from ${options.out} on your domain.`);
+  for (const line of nextSteps(files.signingKey)) console.log(line);
 }

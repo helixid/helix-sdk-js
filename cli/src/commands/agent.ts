@@ -15,9 +15,11 @@ export interface AgentOnboardOptions {
  * proof that this agent is authorized to onboard with the scopes/domains it
  * was granted.
  *
- * Agent self-custody has been retired: the server generates and holds the
- * private key itself. No local keypair, no wallet file, no passphrase —
- * only `{ agentDid, vcId }` comes back.
+ * This is the legacy enrolment route (`POST /v1/onboard`): the server
+ * generates and holds the private key, so there is no local keypair, wallet
+ * file or passphrase, and only `{ agentDid, vcId }` comes back. New agents
+ * are created in the console (a Helix-held key by default) or, with a key of
+ * your own, through `helix init`.
  */
 export async function runAgentOnboard(options: AgentOnboardOptions): Promise<void> {
   const domains = options.domains

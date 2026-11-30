@@ -172,7 +172,7 @@ export async function helixInit(options: HelixInitOptions): Promise<HelixInitRes
   await writeJson(files.card, enrolled.documents.card);
   await writeFile(
     files.signingKey,
-    `# The private key of ${challenge.did} (${kid}). Self-custody: it never leaves this host.\nHELIX_AGENT_DID=${challenge.did}\nHELIX_AGENT_KID=${fragment}\n${envVar}=${Buffer.from(seed).toString('hex')}\n`,
+    `# The private key of ${challenge.did} (${kid}). Self-custody: it never leaves this host.\nHELIX_AGENT_DID=${challenge.did}\n${envVar}=${Buffer.from(seed).toString('hex')}\n`,
     { encoding: 'utf8', mode: 0o600 },
   );
   await chmod(files.signingKey, 0o600);
@@ -385,7 +385,7 @@ async function writeKeyFiles(
   await mkdir(outDir, { recursive: true });
   const signingKey = join(outDir, INIT_FILES.signingKey);
   const summaryPath = join(outDir, INIT_FILES.summary);
-  await writeFile(signingKey, `# The private key of ${did} (${kid}). Self-custody: it never leaves this host.\nHELIX_AGENT_DID=${did}\nHELIX_AGENT_KID=${fragment}\n${envVar}=${Buffer.from(seed).toString('hex')}\n`, {
+  await writeFile(signingKey, `# The private key of ${did} (${kid}). Self-custody: it never leaves this host.\nHELIX_AGENT_DID=${did}\n${envVar}=${Buffer.from(seed).toString('hex')}\n`, {
     encoding: 'utf8',
     mode: 0o600,
   });

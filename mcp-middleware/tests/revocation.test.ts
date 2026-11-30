@@ -84,6 +84,7 @@ describe.skipIf(!haveVerifierFixtures)('revocation through the local verifier (s
       nonceStore: new MemoryNonceStore({ now: clock }),
       clock,
       reportVerification: () => undefined,
+      requireLinkOrigin: false,
       ...options,
     });
   }

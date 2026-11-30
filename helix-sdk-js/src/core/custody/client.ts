@@ -188,9 +188,9 @@ export class HelixCustodyClient {
   /**
    * Custodial agents are created in one call; self-custody returns the enrollment token for `helix init`.
    * `requestedDomains` (bare hosts or http(s) URLs) become `#domain-N` LinkedDomains entries in the agent's
-   * DID document. `maxDelegationDepth` (0 to 5, default 0) stays on Helix's custody record, never on a
-   * credential: how many hops may sit below the agent in a chain. Helix enforces it on the hops it signs
-   * (`POST /v1/grants`, `/v1/grants/:id/hops`); 0 means the agent cannot delegate.
+   * DID document. `maxDelegationDepth` (0 to 5, default 0) is how many links may sit below the agent in a
+   * chain: written into each of its base visas, checked by every verifier and by `kyaos.handOff`, and by
+   * Helix on the links it signs; 0 means the agent cannot hand work on.
    * `discoverable` (default true, the Console's "Make discoverable") lists the agent in the Helix agent
    * registry once it is active; false keeps it out. It can still be called and delegated to by its DID.
    */

@@ -10,9 +10,8 @@ export interface StructuredTool {
 }
 
 /**
- * Agent self-custody has been retired — there is no local wallet file to
- * read `credentialSubject.privilegeScopes` from anymore. `listVCs()`
- * already returns `scopes` directly on each summary, so this is one API
+ * The agent's scopes come from the API, not from a local wallet file:
+ * `listVCs()` returns `scopes` directly on each summary, so this is one API
  * call (no need to separately fetch and parse a full VC).
  */
 export async function filterToolsByScope<T extends StructuredTool>(

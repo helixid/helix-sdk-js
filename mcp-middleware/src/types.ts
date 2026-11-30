@@ -116,10 +116,11 @@ export interface MCPMiddlewareOptions {
    * Receives an event for every decision: allowed and refused, for an
    * identified caller and for one the guard could not identify (no
    * credential, a bad token, a refused proof naming no DID, a replay, ...).
-   * Open methods are not audited. See `createHelixAuditSink`.
+   * Open methods are not audited. `helixMcpGate` sets it by itself; see
+   * `McpAuditTrail.toolAuditSink()` for a sink of your own.
    */
   auditSink?: AuditSink;
-  /** Called when `auditSink` throws. Audit failures never block or fail a tool call. */
+  /** Called when `auditSink` throws; default a console warning. Audit failures never block or fail a tool call. */
   onAuditError?: (error: unknown) => void;
   /** This server's DID: the proof audience, included in audit events; defaults to `expectedTargetService`. */
   serviceDid?: string;
