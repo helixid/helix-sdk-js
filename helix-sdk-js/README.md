@@ -24,16 +24,15 @@ An agent signs every MCP request it sends. The proof is bound to that
 request's body and to the service's DID, and lives 60 seconds at most.
 
 By default Helix holds the agent's key, so the agent asks Helix to sign
-(`HelixCustodialSigner`). There is no private key on your side:
+(`HelixCustodialSigner`). There is no private key on your side. Set two
+variables, both from the console when you created the agent:
+`HELIX_AGENT_DID` and `HELIX_API_KEY` (this agent's API key).
 
 ```ts
 import { HelixCustodialSigner, kyaos } from '@helixid/sdk-js';
 
-const signer = new HelixCustodialSigner({
-  did: process.env.AGENT_DID!,          // from the console, when you created the agent
-  apiUrl: 'https://api.helixid.dev',
-  apiKey: process.env.HELIX_API_KEY!,   // this agent's API key
-});
+// Reads HELIX_AGENT_DID and HELIX_API_KEY; signs at https://api.helixid.dev.
+const signer = new HelixCustodialSigner();
 
 const signed = await kyaos.withRequestProof(
   { name: 'search_books', arguments: { query: 'dune' } },
@@ -51,14 +50,16 @@ const reply = await fetch('https://your-server.example/mcp', {
 ### If you hold your own key
 
 Create the agent with `helix init` (the key is generated on your machine and
-only its public half is sent), then sign with `EnvSigner`. Nothing else
+only its public half is sent). It writes `signing-key.env` with two
+variables, `HELIX_AGENT_DID` and `HELIX_SIGNING_KEY`; keep that file secret
+and load it where the agent runs. Then sign with `EnvSigner`. Nothing else
 changes:
 
 ```ts
 import { EnvSigner, kyaos } from '@helixid/sdk-js';
 
-// Reads the private key from HELIX_SIGNING_KEY at each sign() call.
-const signer = new EnvSigner({ did: process.env.AGENT_DID! });
+// Reads HELIX_AGENT_DID and HELIX_SIGNING_KEY, and finds the key's id in the agent's DID document.
+const signer = await EnvSigner.fromEnv();
 const signed = await kyaos.withRequestProof(call, signer, { audience: process.env.TARGET_SERVICE! });
 ```
 

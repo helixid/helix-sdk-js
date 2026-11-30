@@ -1,7 +1,7 @@
 ---
 '@helixid/sdk-js': major
 '@helixid/mcp-middleware': major
-'@helixid/cli': patch
+'@helixid/cli': minor
 '@helixid/mcp-server': patch
 ---
 
@@ -47,3 +47,30 @@ verifier accepts the status list an agent's account signs.
 - READMEs lead with the Helix-held key (`HelixCustodialSigner`), then
   `EnvSigner` for a key you hold; the "agent self-custody has been retired"
   wording is gone.
+
+Agent variables and the gate's report hook (second report, 29 Nov).
+
+`@helixid/sdk-js`
+
+- **Two variables for an agent.** `HELIX_AGENT_DID`, plus `HELIX_SIGNING_KEY`
+  (own key) or `HELIX_API_KEY` (key Helix holds). `new EnvSigner()` and
+  `new HelixCustodialSigner()` read them from the environment; no DID in code.
+  `HelixCustodialSigner` signs at HelixID's API unless `apiUrl` or
+  `HELIX_API_URL` says otherwise, and throws when it has no key to sign with.
+- **No key id variable.** `EnvSigner.fromEnv()` works out the public key from
+  the private key and finds the matching key in the agent's published DID
+  document, once. `signing-key.env` holds just `HELIX_AGENT_DID` and
+  `HELIX_SIGNING_KEY` (no `HELIX_AGENT_KID`).
+
+`@helixid/cli`
+
+- `helix init` and `helix custody take` end with what to do next: which file
+  is secret and the one line that loads it.
+
+`@helixid/mcp-middleware`
+
+- **The gate connects the verifier's report hook by itself.** With audit on,
+  each verification is recorded in the call's decision event and nothing is
+  printed; the "local verifications are unrecorded" line appears only when
+  audit is off, and says why. `unrecordedReporter` takes the reason;
+  `recordedByAuditTrail` is exported.

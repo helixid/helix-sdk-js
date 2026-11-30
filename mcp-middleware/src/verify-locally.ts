@@ -212,16 +212,28 @@ export function cardEndpointOf(document: unknown): string | undefined {
   return undefined;
 }
 
-/** The default `reportVerification`: says once that verifications go unrecorded until story A-1 connects the trail. */
+/**
+ * The default `reportVerification`: says once that verifications go
+ * unrecorded, and why (`reason`; default: no hook is set). `helixMcpGate`
+ * connects the hook itself when its audit is on, so this line appears there
+ * only when audit is really off.
+ */
 // eslint-disable-next-line no-console -- the default reporter's one line of output goes to the console
-export function unrecordedReporter(log: (message: string) => void = (message) => console.warn(message)): ReportVerification {
+export function unrecordedReporter(log: (message: string) => void = (message) => console.warn(message), reason = 'no reportVerification hook is set'): ReportVerification {
   let said = false;
   return () => {
     if (said) return;
     said = true;
-    log('[kya-os] local verifications are unrecorded: no reportVerification hook is set (story A-1 connects the audit trail)');
+    log(`[kya-os] local verifications are unrecorded: ${reason}`);
   };
 }
+
+/**
+ * The report hook of a verifier whose gate records through an audit trail:
+ * the decision event the trail records for the same call already carries the
+ * verification (level, first reason), so nothing more is written here.
+ */
+export const recordedByAuditTrail: ReportVerification = () => undefined;
 
 /** The JSON-RPC request a call's proof binds: the one received when the host has it, else rebuilt as `tools/call`. */
 export function requestOf(call: LocalVerifierCall): kyaos.verifier.ProofRequest {

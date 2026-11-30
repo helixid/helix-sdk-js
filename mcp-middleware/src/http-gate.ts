@@ -14,6 +14,7 @@ import type { DetachedProof } from './kyaos/response-proof.js';
 import { buildProtectedResourceMetadata, protectedResourceMetadataUrl, toHttpErrorResponse, type ProtectedResourceMetadata } from './metadata.js';
 import { helixidMCPMiddleware, type AuthorizedCaller, type MCPMiddleware } from './middleware.js';
 import type { MCPMiddlewareOptions, MiddlewareVerifierOptions } from './types.js';
+import { recordedByAuditTrail, unrecordedReporter } from './verify-locally.js';
 
 /**
  * Everything the one-line gate needs: the guard's own options
@@ -192,12 +193,17 @@ export function helixMcpGate(options: HelixMcpGateOptions): HelixMcpGate {
   // The handshake needs an identified caller, not a scope: listed with none, at any level (it opens a session, it acts on nothing).
   const toolScopes = kyaos && auth.toolScopes ? { ...auth.toolScopes, [kyaos.handshakeToolName]: [] } : auth.toolScopes;
   // The replay store: the KYA-OS runtime's, else the one the environment names (KYAOS_NONCE_STORE), shared by every instance that names it.
+  // The report hook: with audit on, the trail records each verification in the call's decision event; with it off, say why once.
+  const settings = auth.verifier as MiddlewareVerifierOptions | undefined;
   const verifier =
-    auth.verifier === undefined || isBuiltVerifier(auth.verifier) || (auth.verifier as MiddlewareVerifierOptions).nonceStore !== undefined
+    settings === undefined || isBuiltVerifier(settings)
       ? auth.verifier
       : {
-          ...(auth.verifier as MiddlewareVerifierOptions),
-          nonceStore: kyaos?.nonceStore ?? deferredNonceStoreFromEnv(env ?? process.env, { now: (auth.verifier as MiddlewareVerifierOptions).clock ?? Date.now }),
+          ...settings,
+          ...(settings.nonceStore !== undefined ? {} : { nonceStore: kyaos?.nonceStore ?? deferredNonceStoreFromEnv(env ?? process.env, { now: settings.clock ?? Date.now }) }),
+          ...(settings.reportVerification !== undefined
+            ? {}
+            : { reportVerification: audit !== undefined ? recordedByAuditTrail : unrecordedReporter(settings.log, auditOption === false ? 'audit: false' : `audit is off: ${ownAudit?.reason ?? 'no trail'}`) }),
         };
   const guard = helixidMCPMiddleware({
     ...auth,

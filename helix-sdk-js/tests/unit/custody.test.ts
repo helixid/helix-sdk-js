@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   CustodyApiError,
   EnvSigner,
+  HELIX_API_URL,
   HelixCustodialSigner,
   HelixCustodyClient,
   activateAgent,
@@ -28,6 +29,7 @@ import {
   type Signer,
 } from '../../src/core/custody/index.js';
 import { toPublicKeyJwk } from '../../src/core/agent-key.js';
+import { derivePublicKey, generateKeyPair, publicKeyToMultibase } from '../../src/core/keys.js';
 import * as kyaos from '../../src/core/kyaos/index.js';
 
 const FIXTURES_DIR = process.env['HELIX_CORE_FIXTURES_DIR'] ?? fileURLToPath(new URL('../../../../helix-core/fixtures', import.meta.url));
@@ -249,19 +251,64 @@ describe('HelixCustodialSigner', () => {
     expect(JSON.parse(api.calls[0]!.body!)).toEqual({ payload: base64UrlEncode(data), kid: 'key-1' });
     expect(JSON.stringify(signer)).toBe(`{"did":"${DID}","kid":"key-1"}`);
     const owner = signingApi(`${DID}#key-1`, 'owners');
-    expect(await new HelixCustodialSigner({ apiUrl: 'https://h', did: DID, subject: 'owner', fetch: owner.fetch }).sign(data)).toHaveLength(64);
+    expect(await new HelixCustodialSigner({ apiUrl: 'https://h', did: DID, subject: 'owner', apiKey: 'k', fetch: owner.fetch }).sign(data)).toHaveLength(64);
     expect(await new HelixCustodialSigner({ apiUrl: 'x', did: DID, client: new HelixCustodyClient({ apiUrl: 'https://h', fetch: api.fetch }) }).sign(data)).toHaveLength(64);
   });
 
   it('refuses what is not a signature of the key it names', async () => {
     const wrongKid = signingApi(`${DID}#key-9`);
-    await expect(new HelixCustodialSigner({ apiUrl: 'https://h', did: DID, fetch: wrongKid.fetch }).sign(new Uint8Array([1]))).rejects.toThrow(/signed with/);
+    await expect(new HelixCustodialSigner({ apiUrl: 'https://h', did: DID, apiKey: 'k', fetch: wrongKid.fetch }).sign(new Uint8Array([1]))).rejects.toThrow(/signed with/);
     const short = fakeApi({ [`POST /v1/agents/${DID}/sign`]: () => ({ body: { did: DID, kid: `${DID}#key-1`, alg: 'EdDSA', signature: 'AAAA' } }) });
-    await expect(new HelixCustodialSigner({ apiUrl: 'https://h', did: DID, fetch: short.fetch }).sign(new Uint8Array([1]))).rejects.toThrow(/64-byte/);
+    await expect(new HelixCustodialSigner({ apiUrl: 'https://h', did: DID, apiKey: 'k', fetch: short.fetch }).sign(new Uint8Array([1]))).rejects.toThrow(/64-byte/);
     const refused = fakeApi({ [`POST /v1/agents/${DID}/sign`]: () => ({ status: 409, body: { error: { code: 'CUSTODIAL_SIGNING_REFUSED', message: 'self' } } }) });
-    await expect(new HelixCustodialSigner({ apiUrl: 'https://h', did: DID, fetch: refused.fetch }).sign(new Uint8Array([1]))).rejects.toMatchObject({ code: 'CUSTODIAL_SIGNING_REFUSED' });
-    await expect(new HelixCustodialSigner({ apiUrl: 'https://h', did: DID }).sign('text' as never)).rejects.toThrow(/bytes/);
-    expect(() => new HelixCustodialSigner({ apiUrl: 'https://h', did: 'x' })).toThrow(/did must be a DID/);
+    await expect(new HelixCustodialSigner({ apiUrl: 'https://h', did: DID, apiKey: 'k', fetch: refused.fetch }).sign(new Uint8Array([1]))).rejects.toMatchObject({ code: 'CUSTODIAL_SIGNING_REFUSED' });
+    await expect(new HelixCustodialSigner({ apiUrl: 'https://h', did: DID, apiKey: 'k' }).sign('text' as never)).rejects.toThrow(/bytes/);
+    expect(() => new HelixCustodialSigner({ apiUrl: 'https://h', did: 'x', apiKey: 'k' })).toThrow(/did must be a DID/);
+  });
+
+  it('reads the agent DID, its API key and the API address from the environment, and HelixID\'s API by default', async () => {
+    const api = signingApi(`${DID}#key-1`);
+    const fromEnv = new HelixCustodialSigner({ env: { HELIX_AGENT_DID: ` ${DID} `, HELIX_API_KEY: 'agent-key' }, fetch: api.fetch });
+    expect(fromEnv.did).toBe(DID);
+    await fromEnv.sign(new Uint8Array([1]));
+    expect(api.calls[0]).toMatchObject({ url: `${HELIX_API_URL}/v1/agents/${encodeURIComponent(DID)}/sign`, headers: { authorization: 'Bearer agent-key' } });
+    const selfHosted = signingApi(`${DID}#key-1`);
+    await new HelixCustodialSigner({ env: { HELIX_AGENT_DID: DID, HELIX_API_KEY: 'k', HELIX_API_URL: 'https://helix.internal' }, fetch: selfHosted.fetch }).sign(new Uint8Array([1]));
+    expect(selfHosted.calls[0]!.url).toBe(`https://helix.internal/v1/agents/${encodeURIComponent(DID)}/sign`);
+    expect(() => new HelixCustodialSigner({ env: {} })).toThrow('HelixCustodialSigner: pass did, or set HELIX_AGENT_DID');
+    expect(() => new HelixCustodialSigner({ env: { HELIX_AGENT_DID: 'agent-1', HELIX_API_KEY: 'k' } })).toThrow('HELIX_AGENT_DID must be a DID');
+    expect(() => new HelixCustodialSigner({ env: { HELIX_AGENT_DID: DID, HELIX_API_KEY: ' ' } })).toThrow(/set HELIX_API_KEY/);
+    // An admin key (self-hosted set-up) or a client of one's own needs no agent key.
+    expect(new HelixCustodialSigner({ env: { HELIX_AGENT_DID: DID }, adminApiKey: 'admin' }).did).toBe(DID);
+  });
+});
+
+describe('EnvSigner from the environment: the agent DID and its key, no key id', () => {
+  const document = (kid: string, publicKeyHex: string) => ({ id: DID, verificationMethod: [{ id: `${DID}#${kid}`, type: 'JsonWebKey2020', controller: DID, publicKeyJwk: { kty: 'OKP', crv: 'Ed25519', x: Buffer.from(publicKeyHex, 'hex').toString('base64url') } }] });
+  const env = { HELIX_AGENT_DID: DID, HELIX_SIGNING_KEY: SEED_HEX };
+
+  it('reads HELIX_AGENT_DID, and finds its key id by matching the key against the published DID document', async () => {
+    expect(new EnvSigner({ env }).did).toBe(DID);
+    const other = generateKeyPair();
+    const published = { ...document('key-7', derivePublicKey(SEED_HEX)), verificationMethod: [...document('key-2', other.publicKey).verificationMethod, ...document('key-7', derivePublicKey(SEED_HEX)).verificationMethod] };
+    const asked: string[] = [];
+    const signer = await EnvSigner.fromEnv({ env, resolveDid: async (did) => (asked.push(did), published as never) });
+    expect([signer.did, signer.kid, asked]).toEqual([DID, 'key-7', [DID]]);
+    expect(await ed25519.verifyAsync(await signer.sign(new Uint8Array([1])), new Uint8Array([1]), derivePublicKey(SEED_HEX))).toBe(true);
+    expect(JSON.stringify(signer)).toBe(`{"did":"${DID}","kid":"key-7"}`);
+  });
+
+  it('says what is missing: the DID, a readable document, or a key in it that matches', async () => {
+    expect(() => new EnvSigner({ env: { HELIX_SIGNING_KEY: SEED_HEX } })).toThrow('EnvSigner: pass did, or set HELIX_AGENT_DID');
+    await expect(EnvSigner.fromEnv({ env, resolveDid: async () => null })).rejects.toThrow(`EnvSigner: the DID document of ${DID} could not be read`);
+    await expect(EnvSigner.fromEnv({ env, resolveDid: async () => { throw new Error('404'); } })).rejects.toThrow(/could not be read: 404/);
+    await expect(EnvSigner.fromEnv({ env, resolveDid: async () => document('key-1', generateKeyPair().publicKey) as never })).rejects.toThrow(`publishes no key matching HELIX_SIGNING_KEY`);
+    await expect(EnvSigner.fromEnv({ env: { HELIX_AGENT_DID: DID } })).rejects.toThrow(/HELIX_SIGNING_KEY is not set/);
+    // A did:key needs no lookup to resolve: its document is the DID itself.
+    const key = generateKeyPair();
+    const didKey = `did:key:${publicKeyToMultibase(key.publicKey)}`;
+    const own = await EnvSigner.fromEnv({ env: { HELIX_AGENT_DID: didKey, HELIX_SIGNING_KEY: key.privateKey } });
+    expect(own.kid).toBe(didKey.slice('did:key:'.length));
   });
 });
 
@@ -279,7 +326,7 @@ describe('the agent runtime takes any Signer (a KYA-OS request proof)', () => {
     const custodialApi = fakeApi({
       [`POST /v1/agents/${DID}/sign`]: (body) => ({ body: { did: DID, kid: `${DID}#key-1`, alg: 'EdDSA', signature: base64UrlEncode(ed25519.sign(base64UrlDecode(body['payload'] as string)!, seed)) } }),
     });
-    const viaHelix = await prove(new HelixCustodialSigner({ apiUrl: 'https://h', did: DID, fetch: custodialApi.fetch }));
+    const viaHelix = await prove(new HelixCustodialSigner({ apiUrl: 'https://h', did: DID, apiKey: 'k', fetch: custodialApi.fetch }));
     expect(viaHelix).toEqual(viaEnv);
     expect(viaHelix.kid).toBe(`${DID}#key-1`);
     expect(custodialApi.calls.map((call) => call.url)).toEqual([`https://h/v1/agents/${encodeURIComponent(DID)}/sign`]);

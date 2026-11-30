@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryAuditSink, auditEventDigest, type AuditProducerEvent } from '@helixid/sdk-js';
+import { makeAgent, proofMeta } from './proof-helpers.js';
 import { AUDIT_OK_LINE, HELIX_AUDIT_API_URL, createGateAudit, createMcpAuditTrail, helixAuditUrls, helixMcpGate, helixidMCPMiddleware, type GatedRequest, type HelixMcpGate } from '../src/index.js';
 
 const SERVICE = 'did:web:orders.helix.test';
@@ -272,6 +273,37 @@ describe('helixMcpGate audit', () => {
     await (await serve(own))();
     expect(sink.eventTypes).toEqual(['session.established', 'authorization.approved', 'tool.call.started', 'tool.call.completed']);
     expect(lines).toEqual([]);
+  });
+});
+
+describe('the verifier\'s report hook in the gate', () => {
+  const agent = makeAgent();
+  const service = 'did:web:orders.helix.test';
+  /** One verified call through the gate's guard, with the verifier built from settings that set no report hook. */
+  async function verifyOnce(env: Record<string, string>, audit?: false) {
+    const said: string[] = [];
+    const gate = helixMcpGate({
+      resource: 'http://127.0.0.1/mcp',
+      serviceDid: service,
+      env,
+      requiredScopes: [],
+      minimumLevel: 'L1',
+      verifier: { resolveDid: async () => agent.document as never, log: (line: string) => void said.push(line) },
+      ...(audit === false ? { audit } : { audit: { fetch: fakeApi().fetch, log: { info: () => undefined, warn: () => undefined } } }),
+    });
+    await gate.auditReady;
+    const call = { name: 'lookup_order', input: {} };
+    await gate.guard.authorize({ ...call, _meta: await proofMeta(agent.signer, service, call, undefined, { now: Date.now() }) });
+    return said;
+  }
+
+  it('says nothing when audit is on: the trail records each verification in the call\'s decision event', async () => {
+    expect(await verifyOnce(KEY)).toEqual([]);
+  });
+
+  it('says once, and why, when audit is off', async () => {
+    expect(await verifyOnce({})).toEqual(['[kya-os] local verifications are unrecorded: audit is off: HELIX_API_KEY is not set']);
+    expect(await verifyOnce(KEY, false)).toEqual(['[kya-os] local verifications are unrecorded: audit: false']);
   });
 });
 

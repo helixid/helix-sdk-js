@@ -24,17 +24,25 @@
 
 import { HelixCustodyClient, type CustodySubjectKind, type FetchLike } from './client.js';
 import { base64UrlDecode, base64UrlEncode } from './proof.js';
-import { kidFragment, type Signer } from './signer.js';
+import { agentDidFromEnv, kidFragment, type Signer } from './signer.js';
+
+/** HelixID's API: where a Helix-held key signs unless `apiUrl` or `HELIX_API_URL` says otherwise. */
+export const HELIX_API_URL = 'https://api.helixid.dev';
 
 export interface HelixCustodialSignerOptions {
-  apiUrl: string;
-  did: string;
+  /** Default `HELIX_API_URL` from `env`, else HelixID's API. */
+  apiUrl?: string | undefined;
+  /** The agent's DID. Default `HELIX_AGENT_DID` from `env`. */
+  did?: string | undefined;
   /** Fragment or full verification-method id of the Helix-held key. Default `key-1`. */
   kid?: string | undefined;
   /** What the DID is. Default `agent`. */
   subject?: CustodySubjectKind | undefined;
   adminApiKey?: string | undefined;
+  /** The agent's API key. Default `HELIX_API_KEY` from `env` (unless `adminApiKey` or `client` is given). */
   apiKey?: string | undefined;
+  /** Where `HELIX_AGENT_DID`, `HELIX_API_KEY` and `HELIX_API_URL` are read. Default `process.env`. */
+  env?: Readonly<Record<string, string | undefined>> | undefined;
   fetch?: FetchLike | undefined;
   /** An existing custody client, instead of the connection options above. */
   client?: HelixCustodyClient | undefined;
@@ -46,14 +54,21 @@ export class HelixCustodialSigner implements Signer {
   readonly #client: HelixCustodyClient;
   readonly #subject: CustodySubjectKind;
 
-  constructor(options: HelixCustodialSignerOptions) {
-    if (typeof options?.did !== 'string' || !options.did.startsWith('did:')) throw new Error('HelixCustodialSigner: did must be a DID');
-    this.did = options.did;
-    this.kid = kidFragment(options.did, options.kid);
+  constructor(options: HelixCustodialSignerOptions = {}) {
+    const env = options.env ?? process.env;
+    const set = (name: string): string | undefined => (env[name]?.trim() ? env[name]!.trim() : undefined);
+    const did = options.did ?? agentDidFromEnv(env, 'HelixCustodialSigner');
+    if (typeof did !== 'string' || !did.startsWith('did:')) throw new Error('HelixCustodialSigner: did must be a DID');
+    this.did = did;
+    this.kid = kidFragment(did, options.kid);
     this.#subject = options.subject ?? 'agent';
+    const apiKey = options.apiKey ?? (options.adminApiKey === undefined ? set('HELIX_API_KEY') : undefined);
+    if (options.client === undefined && apiKey === undefined && options.adminApiKey === undefined) {
+      throw new Error('HelixCustodialSigner: pass apiKey, or set HELIX_API_KEY (the agent\'s API key)');
+    }
     this.#client =
       options.client ??
-      new HelixCustodyClient({ apiUrl: options.apiUrl, adminApiKey: options.adminApiKey, apiKey: options.apiKey, fetch: options.fetch });
+      new HelixCustodyClient({ apiUrl: options.apiUrl ?? set('HELIX_API_URL') ?? HELIX_API_URL, adminApiKey: options.adminApiKey, apiKey, fetch: options.fetch });
   }
 
   async sign(data: Uint8Array): Promise<Uint8Array> {

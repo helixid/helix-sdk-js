@@ -55,7 +55,7 @@ export {
 export type { AuditedToolResult, HelixAuditDeliveryOptions, RunAuditedToolOptions, ToolRegistrar } from './audit-delivery.js';
 
 // The local verifier the guard runs in-process on every tool call (story F-2).
-export { createLocalVerifier, requestOf, unrecordedReporter, cardEndpointOf, resolutionUrl, KYA_OS_CARD_SERVICE_TYPE } from './verify-locally.js';
+export { createLocalVerifier, requestOf, unrecordedReporter, recordedByAuditTrail, cardEndpointOf, resolutionUrl, KYA_OS_CARD_SERVICE_TYPE } from './verify-locally.js';
 export { createResolutionFetch, resolutionTarget, isPublicUnicastAddress, ResolutionRefusedError, RESOLUTION_MAX_BYTES, RESOLUTION_TIMEOUT_MS } from './resolution-fetch.js';
 export type { ResolutionFetchOptions } from './resolution-fetch.js';
 export { RevocationSignalClient, SseParser, createRevocationSignalClient } from './revocation-signals.js';

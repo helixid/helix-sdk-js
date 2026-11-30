@@ -105,6 +105,15 @@ describe('helix init', () => {
     expect(JSON.parse(await readFile(join(out, 'did.json'), 'utf8')).id).toBe(mode.did);
     expect(stdout.join('\n')).toMatch(/active/);
     expect(stdout.join('\n')).toMatch(/custody: self/);
+    // The key file holds just the two variables the SDK reads, and init says what to do with it.
+    const envFile = await readFile(join(out, 'signing-key.env'), 'utf8');
+    expect(envFile.split('\n').filter((line) => line !== '' && !line.startsWith('#')).map((line) => line.split('=')[0])).toEqual(['HELIX_AGENT_DID', 'HELIX_SIGNING_KEY']);
+    expect(envFile).toContain(`HELIX_AGENT_DID=${mode.did}`);
+    const printed = stdout.join('\n');
+    expect(printed).toContain('Next steps:');
+    expect(printed).toContain(`${join(out, 'signing-key.env')} is secret`);
+    expect(printed).toContain(`set -a; . ${join(out, 'signing-key.env')}; set +a`);
+    expect(printed).toContain('await EnvSigner.fromEnv()');
   });
 
   it('own hosting: pending until published, then helix activate checks the domain and activates', async () => {
