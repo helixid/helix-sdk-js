@@ -130,6 +130,12 @@ export interface CapabilityCheckResult extends CapabilityCheck {
   fresh: boolean;
   /** Why each unverified attested capability failed, by name: the first attestation's reason. */
   refusals: Record<string, string>;
+  /**
+   * The agent's delegation depth limit: the smallest `maxDelegationDepth`
+   * among the base visas (attestations) that verified; undefined when none
+   * of them names one.
+   */
+  maxDelegationDepth?: number;
 }
 
 /**
@@ -146,6 +152,7 @@ export async function checkCapabilities(
   const unverified: string[] = [];
   const refusals: Record<string, string> = {};
   let fresh = true;
+  const limits: number[] = [];
   for (const capability of capabilities) {
     if (typeof capability === 'string') {
       unverified.push(capability);
@@ -157,13 +164,15 @@ export async function checkCapabilities(
       if (verdict.ok) {
         holds = true;
         fresh &&= verdict.fresh;
+        const limit = (attestation.vc as { credentialSubject?: { maxDelegationDepth?: unknown } }).credentialSubject?.maxDelegationDepth;
+        if (typeof limit === 'number' && Number.isInteger(limit) && limit >= 0) limits.push(limit);
         break;
       }
       refusals[capability.name] ??= verdict.reason;
     }
     (holds ? verified : unverified).push(capability.name);
   }
-  return { verified, unverified, fresh, refusals };
+  return { verified, unverified, fresh, refusals, ...(limits.length === 0 ? {} : { maxDelegationDepth: Math.min(...limits) }) };
 }
 
 /** The §9.4 proof floor: a boolean, or a proof verdict whose `ok` says whether it held. */

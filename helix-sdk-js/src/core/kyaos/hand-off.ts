@@ -8,6 +8,11 @@
  * An agent hands work to another agent (Harish, 2026-11-28 and 29). The
  * agent signs the link itself, with its own Signer; Helix signs nothing.
  *
+ * 0. It checks the delegation depth limits first (Harish, 2026-11-30): its
+ *    own, and that of every agent that signed a link of the chain it passes
+ *    on, read from their cards' base visas. A link that would go too deep is
+ *    never signed. The service checks again when the call arrives; that
+ *    check is the one that counts.
  * 1. The agent asks Helix for a revocation entry on its own list, in a
  *    request it signs (`helix-status-entry+jwt`).
  * 2. It signs the link: a first link of its own (a hand-off it starts), or a
@@ -20,11 +25,13 @@
  * The chain then travels inside the request (`withRequestProof({chain})`).
  */
 
+import { cardEndpointOf } from '../entity-card.js';
 import { HelixCustodialSigner } from '../custody/custodial-signer.js';
 import { signDataIntegrity } from '../custody/reissue.js';
 import { buildDelegationHop, firstLinkInput, type BuildDelegationHopInput } from './delegation-link.js';
 import { signJws } from './jws.js';
 import type { Signer } from './signer.js';
+import { createDidResolver } from './verifier/resolve.js';
 import type { Caveat, SignedDelegationHop } from './verifier/credentials.js';
 
 export const STATUS_ENTRY_REQUEST_TYP = 'helix-status-entry+jwt';
@@ -38,7 +45,7 @@ export type HandOffFetch = (url: string, init?: { method?: string; headers?: Rec
 
 /** A step of a hand-off that Helix refused or could not be reached for. `step` says which. */
 export class HandOffError extends Error {
-  readonly step: 'entry' | 'list' | 'copy';
+  readonly step: 'depth' | 'entry' | 'list' | 'copy';
   readonly status: number | undefined;
   constructor(step: HandOffError['step'], message: string, status?: number) {
     super(message);
@@ -70,8 +77,68 @@ export interface HandOffOptions {
    */
   signOwnList?: boolean | undefined;
   fetch?: HandOffFetch | undefined;
+  /**
+   * Reads an agent's Entity Card, for the depth check. Default: the card its
+   * DID document points to. Pass `checkDepth: false` to leave the check to
+   * the service.
+   */
+  resolveCard?: ((did: string) => Promise<unknown>) | undefined;
+  checkDepth?: boolean | undefined;
   /** Milliseconds since the epoch; default `Date.now`. */
   now?: number | undefined;
+}
+
+/**
+ * An agent's delegation depth limit as its card shows it: the smallest
+ * `maxDelegationDepth` among its base visas (attestations about it).
+ * Undefined when none names one. The signatures are the service's to check;
+ * this is the early warning.
+ */
+export function cardDepthLimit(card: unknown, did: string): number | undefined {
+  const capabilities = (card as { capabilities?: unknown } | null | undefined)?.capabilities;
+  const limits: number[] = [];
+  for (const capability of Array.isArray(capabilities) ? capabilities : []) {
+    const attestations = (capability as { attestations?: unknown } | null)?.attestations;
+    for (const attestation of Array.isArray(attestations) ? attestations : []) {
+      const subject = (attestation as { vc?: { credentialSubject?: { id?: unknown; maxDelegationDepth?: unknown } } } | null)?.vc?.credentialSubject;
+      if (subject?.id === did && typeof subject.maxDelegationDepth === 'number' && Number.isInteger(subject.maxDelegationDepth)) limits.push(subject.maxDelegationDepth);
+    }
+  }
+  return limits.length === 0 ? undefined : Math.min(...limits);
+}
+
+/** The card a DID's document points to; undefined when it points to none. */
+function defaultCardResolver(fetch: HandOffFetch): (did: string) => Promise<unknown> {
+  const resolveDid = createDidResolver({ fetch: (url) => fetch(url) as never });
+  return async (did) => {
+    const endpoint = cardEndpointOf(await resolveDid(did));
+    if (endpoint === undefined) return undefined;
+    const response = await fetch(endpoint);
+    return response.ok ? response.json() : undefined;
+  };
+}
+
+/**
+ * Throws HandOffError (`depth`) when the new link would put more links below
+ * an agent than its base visas allow: the signer itself, and every agent that
+ * signed a link of `chain`.
+ */
+async function checkDepth(chain: readonly SignedDelegationHop[], signerDid: string, resolveCard: (did: string) => Promise<unknown>): Promise<void> {
+  // The issuer of each link that an agent signed, with how many links will sit below it once the new one is added.
+  const total = chain.length + 1;
+  const signers: Array<{ did: string; below: number }> = chain.flatMap((link, index) => (link.credentialSubject.issuerType === 'agent' ? [{ did: link.issuer, below: total - index }] : []));
+  signers.push({ did: signerDid, below: 1 });
+  for (const { did, below } of signers) {
+    let card: unknown;
+    try {
+      card = await resolveCard(did);
+    } catch (error) {
+      throw new HandOffError('depth', `the card of ${did} could not be read for its delegation depth limit: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const limit = cardDepthLimit(card, did);
+    if (limit === undefined) throw new HandOffError('depth', `${did} names no delegation depth limit in its base visas: a service would refuse the chain`);
+    if (below > limit) throw new HandOffError('depth', `${did} allows ${limit} link(s) below it; this link would put ${below} below it`);
+  }
 }
 
 export interface HandedOff {
@@ -131,6 +198,9 @@ export async function handOff(options: HandOffOptions): Promise<HandedOff> {
   if (parent !== undefined && parent.credentialSubject.invoker !== options.signer.did) {
     throw new TypeError(`handOff: the last link of the chain was given to ${String(parent.credentialSubject.invoker)}, not ${options.signer.did}`);
   }
+
+  // 0. The depth limits, before anything is asked or signed.
+  if (options.checkDepth !== false) await checkDepth(chain, options.signer.did, options.resolveCard ?? defaultCardResolver(context.fetch));
 
   // 1. An entry on the agent's own list.
   const entry = (await send(context, 'entry', 'POST', '/v1/status-list/entries', await signed(context, STATUS_ENTRY_REQUEST_TYP, '/v1/status-list/entries', {}))) as BuildDelegationHopInput['statusEntry'];

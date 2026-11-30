@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { kyaos } from '@helixid/sdk-js';
 import { helixidMCPMiddleware } from '../src/middleware.js';
 import { ProofError } from '../src/errors.js';
+import { cardFor } from './delegation-helpers.js';
 import { fixtureSigner, fixtureVerifier, haveVerifierFixtures, loadCases, loadEnvironment, makeAgent, proofMeta, NOW_MS } from './proof-helpers.js';
 
 const SERVICE = 'did:web:orders.helix.test';
@@ -146,7 +147,8 @@ describe.skipIf(!haveVerifierFixtures)('helixidMCPMiddleware over the shared fix
 
   it('by default refuses a chain whose links do not say who they act for, and passes one that does', async () => {
     const did = (name: string): string => env.keys[name]!.did;
-    const cards = { [did('agent')]: env.cards['attested'] };
+    // The agent that signs the second link shows its delegation depth limit in its base visas.
+    const cards = { [did('agent')]: env.cards['attested'], [did('parent')]: cardFor(env, did('parent'), ['read:orders'], undefined, 1) };
     const [fixtureRoot, fixtureLeaf] = chain as Array<{ credentialStatus: never }>;
     const call = { name: 'lookup_order', input: { orderId: 'ORD-1001' } };
     // `requireLinkOrigin: undefined` is the gate's own default (the fixture helper turns it off for the shared chains).

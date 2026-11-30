@@ -51,7 +51,7 @@
  */
 
 import type { DidResolver, Ed25519PublicJwk } from '../jws.js';
-import { checkCapabilities, deriveConformanceLevel, type CapabilityCheck, type CardCapability, type ConformanceLevel } from './attestation.js';
+import { checkCapabilities, deriveConformanceLevel, type CapabilityCheck, type CapabilityCheckResult, type CardCapability, type ConformanceLevel } from './attestation.js';
 import { validateEntityCard, type EntityCard } from './card.js';
 import { ReasonCodes, type ReasonCode } from './codes.js';
 import {
@@ -296,7 +296,74 @@ interface ChainStart {
   refusal?: { code: ReasonCode; message: string };
   /** The starting agent's verified capabilities; undefined when a user started the chain. */
   scopes?: readonly string[];
+  /** The starting agent's delegation depth limit, when it is an agent and names one. */
+  maxDelegationDepth?: number;
   fresh: boolean;
+}
+
+/** How a refusal names an agent that signed a link: the starting agent, or the one that signed hop `n`. */
+interface SignerLabels {
+  /** "the starting agent" or "the agent that signed hop 2". */
+  who: string;
+  /** "the first link" or "hop 2". */
+  link: string;
+}
+
+type SigningAgent = { refusal: { code: ReasonCode; message: string } } | { card: EntityCard; check: CapabilityCheckResult; fresh: boolean };
+
+/**
+ * An agent that signed a link, read from its card: it publishes one, the card
+ * is its own and an agent's, it is not revoked, and its base visas
+ * (attestations) verify. The caller then checks what it needs: the scopes the
+ * link hands on, the depth limit.
+ */
+async function readSigningAgent(
+  did: string,
+  labels: SignerLabels,
+  seams: VerifierSeams,
+  options: VerifierOptions,
+  read: { now: number; reads: Map<string, StatusListRead>; scopes: readonly string[] },
+  card?: unknown,
+): Promise<SigningAgent> {
+  const refuse = (code: ReasonCode, message: string): SigningAgent => ({ refusal: { code, message } });
+  let value = card;
+  if (value === undefined) {
+    if (typeof seams.resolveCard !== 'function') {
+      return refuse(ReasonCodes.CARD_UNRESOLVABLE, `no resolveCard seam: whether ${labels.link}'s issuer ${did} is an agent cannot be read`);
+    }
+    try {
+      value = await seams.resolveCard(did);
+    } catch (error) {
+      return refuse(ReasonCodes.CARD_UNRESOLVABLE, `the card of ${labels.link}'s issuer ${did} could not be read: ${(error as Error).message}`);
+    }
+  }
+  if (value === undefined || value === null) return refuse(ReasonCodes.LINK_ORIGIN_MISMATCH, `${labels.link} says an agent issued it, but ${did} publishes no Entity Card`);
+  const problems = validateEntityCard(value);
+  if (problems.length > 0) return refuse(ReasonCodes.CARD_MALFORMED, `${labels.who}'s card: ${problems.join('; ')}`);
+  const agentCard = value as EntityCard;
+  if (agentCard.id !== did) return refuse(ReasonCodes.CARD_SUBJECT_MISMATCH, `${labels.who}'s card is ${agentCard.id}'s, not ${did}'s`);
+  if (agentCard.entityType !== 'agent') return refuse(ReasonCodes.LINK_ORIGIN_MISMATCH, `${labels.link} says an agent issued it, but ${did} is a ${String(agentCard.entityType)}`);
+  const context = { now: read.now, scopes: read.scopes, reads: read.reads, ...(options.liveStatus === true ? { live: true } : {}) };
+  let fresh = true;
+  if (agentCard.revocation !== undefined) {
+    const checker = revocationSeam(seams, options);
+    if (checker === undefined) return refuse(ReasonCodes.STATUS_SEAM_MISSING, `no fetchStatusList seam: ${labels.who}'s revocation entry cannot be read`);
+    const verdict = await cardRevocationVerdict(agentCard, did, checker, seams.resolveDid, context);
+    if (verdict.revoked) return refuse(verdict.code ?? ReasonCodes.STATUS_REVOKED, `${labels.who} ${did}: ${verdict.message ?? 'revoked'}`);
+    fresh = verdict.fresh;
+  }
+  const check = await checkCapabilities((Array.isArray(agentCard.capabilities) ? agentCard.capabilities : []) as CardCapability[], seams.resolveDid!, {
+    subjectDid: did,
+    trustedIssuers: seams.trustedIssuers ?? '*',
+    now: read.now,
+    maxClockSkewMs: options.maxClockSkewMs,
+    fetchStatusList: seams.fetchStatusList,
+    checkRevocation: revocationSeam(seams, options),
+    scopes: read.scopes,
+    reads: read.reads,
+    ...(options.liveStatus === true ? { liveStatus: true } : {}),
+  });
+  return { card: agentCard, check, fresh: fresh && check.fresh };
 }
 
 /**
@@ -329,37 +396,53 @@ async function checkChainStart(
   if (startedBy === 'user') {
     return published ? refuse(ReasonCodes.LINK_ORIGIN_MISMATCH, `the first link says a user issued it, but ${starter} publishes an Entity Card`) : { fresh: true };
   }
-  if (!published) return refuse(ReasonCodes.LINK_ORIGIN_MISMATCH, `the first link says an agent issued it, but ${starter} publishes no Entity Card`);
-  const problems = validateEntityCard(value);
-  if (problems.length > 0) return refuse(ReasonCodes.CARD_MALFORMED, `the starting agent's card: ${problems.join('; ')}`);
-  const card = value as EntityCard;
-  if (card.id !== starter) return refuse(ReasonCodes.CARD_SUBJECT_MISMATCH, `the starting agent's card is ${card.id}'s, not ${starter}'s`);
-  if (card.entityType !== 'agent') return refuse(ReasonCodes.LINK_ORIGIN_MISMATCH, `the first link says an agent issued it, but ${starter} is a ${String(card.entityType)}`);
-  const context = { now: read.now, scopes: read.scopes, reads: read.reads, ...(options.liveStatus === true ? { live: true } : {}) };
-  let fresh = true;
-  if (card.revocation !== undefined) {
-    const checker = revocationSeam(seams, options);
-    if (checker === undefined) return refuse(ReasonCodes.STATUS_SEAM_MISSING, "no fetchStatusList seam: the starting agent's revocation entry cannot be read");
-    const verdict = await cardRevocationVerdict(card, starter, checker, seams.resolveDid, context);
-    if (verdict.revoked) return refuse(verdict.code ?? ReasonCodes.STATUS_REVOKED, `the starting agent ${starter}: ${verdict.message ?? 'revoked'}`);
-    fresh = verdict.fresh;
-  }
-  const check = await checkCapabilities((Array.isArray(card.capabilities) ? card.capabilities : []) as CardCapability[], seams.resolveDid!, {
-    subjectDid: starter,
-    trustedIssuers: seams.trustedIssuers ?? '*',
-    now: read.now,
-    maxClockSkewMs: options.maxClockSkewMs,
-    fetchStatusList: seams.fetchStatusList,
-    checkRevocation: revocationSeam(seams, options),
-    scopes: read.scopes,
-    reads: read.reads,
-    ...(options.liveStatus === true ? { liveStatus: true } : {}),
-  });
-  const missing = root.credentialSubject.allowedAction.filter((scope) => !check.verified.includes(scope));
+  const agent = await readSigningAgent(starter, { who: 'the starting agent', link: 'the first link' }, seams, options, read, value ?? null);
+  if ('refusal' in agent) return { refusal: agent.refusal, fresh: false };
+  const missing = root.credentialSubject.allowedAction.filter((scope) => !agent.check.verified.includes(scope));
   if (missing.length > 0) {
     return refuse(ReasonCodes.STARTING_AGENT_UNAUTHORIZED, `the starting agent ${starter} does not hold ${missing.join(', ')}, which its link hands on`);
   }
-  return { scopes: check.verified, fresh: fresh && check.fresh };
+  return {
+    scopes: agent.check.verified,
+    fresh: agent.fresh,
+    ...(agent.check.maxDelegationDepth === undefined ? {} : { maxDelegationDepth: agent.check.maxDelegationDepth }),
+  };
+}
+
+/**
+ * Every agent that signed a link of the chain (a link that says
+ * `issuerType: agent`) must allow the links below it (Harish, 2026-11-30):
+ * the smallest `maxDelegationDepth` among its base visas is how many links
+ * may sit below it. An agent whose limit cannot be read is refused. The
+ * starting agent's limit is already in hand (`startLimit`); the others are
+ * read from their cards.
+ */
+async function checkDelegationDepth(
+  chain: readonly SignedDelegationHop[],
+  startLimit: { checked: boolean; limit?: number },
+  seams: VerifierSeams,
+  options: VerifierOptions,
+  read: { now: number; reads: Map<string, StatusListRead>; scopes: readonly string[] },
+): Promise<{ code: ReasonCode; message: string } | undefined> {
+  for (const [index, link] of chain.entries()) {
+    if (link.credentialSubject.issuerType !== 'agent') continue;
+    const below = chain.length - index;
+    let limit: number | undefined;
+    if (index === 0 && startLimit.checked) {
+      limit = startLimit.limit;
+    } else {
+      const agent = await readSigningAgent(link.issuer, { who: `the agent that signed hop ${index}`, link: `hop ${index}` }, seams, options, read);
+      if ('refusal' in agent) return agent.refusal;
+      limit = agent.check.maxDelegationDepth;
+    }
+    if (limit === undefined) {
+      return { code: ReasonCodes.DELEGATION_DEPTH_UNKNOWN, message: `${link.issuer}, which signed hop ${index}, names no delegation depth limit in its base visas` };
+    }
+    if (below > limit) {
+      return { code: ReasonCodes.DELEGATION_DEPTH_EXCEEDED, message: `${link.issuer} allows ${limit} link(s) below it; hop ${index} puts ${below} below it` };
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -447,6 +530,7 @@ export async function verify(input: VerifierInput, seams: VerifierSeams, options
   let leafAllowedAction: string[] = [];
   /** The verified capabilities of the agent that started the chain, when an agent did: the scopes are intersected with them. */
   let startingAgentScopes: readonly string[] | undefined;
+  let startingAgentLimit: number | undefined;
   let chainFresh = true;
   if (hops !== undefined) {
     const evaluation = evaluateDelegationChainRules(hops, {
@@ -525,8 +609,20 @@ export async function verify(input: VerifierInput, seams: VerifierSeams, options
         return refused(refusals, chainSummary, proved);
       }
       startingAgentScopes = start.scopes;
+      startingAgentLimit = start.maxDelegationDepth;
       chainFresh = chainFresh && start.fresh;
       chainSummary = { ...chainSummary, fresh: chainFresh };
+    }
+    const depth = await checkDelegationDepth(
+      chain,
+      { checked: startedBy === 'agent', ...(startingAgentLimit === undefined ? {} : { limit: startingAgentLimit }) },
+      seams,
+      options,
+      { now, reads, scopes: requestScopes(options, evaluation.allowedAction) },
+    );
+    if (depth !== undefined) {
+      refusals.add(depth.code, depth.message);
+      return refused(refusals, chainSummary, proved);
     }
   }
 

@@ -82,3 +82,20 @@ Hand-offs and grant listing.
   grants one of its users gave at it.
 - `withdrawConsent` may be signed by the agent a grant was given to (the
   user said so in chat), as well as by the service.
+
+The delegation depth limit sits in the agent's base visas (Harish, 30 Nov).
+
+`@helixid/sdk-js`
+
+- The capability attestation schema gains an optional
+  `credentialSubject.maxDelegationDepth` (0 to 5).
+- **The verifier checks it.** Every agent that signed a link (a link with
+  `issuerType: agent`) must allow the links below it: the smallest
+  `maxDelegationDepth` among its verified base visas. An agent whose limit
+  cannot be read is refused. New reason codes `delegation_depth_exceeded`
+  and `delegation_depth_unknown`. `checkCapabilities` reports
+  `maxDelegationDepth`.
+- **`handOff` checks it first**, from the cards of the agent and of every
+  agent that signed a link of the chain it passes on, and signs nothing that
+  would go too deep (`HandOffError` step `depth`). `cardDepthLimit` reads a
+  card's limit. `checkDepth: false` leaves the check to the service.

@@ -47,12 +47,18 @@ function helix(overrides: Record<string, () => { status: number; body: unknown }
   });
   return { fetch, seen };
 }
+/** A card whose base visas name `limits` for `did`; one capability each. */
+const cardOf = (did: string, ...limits: Array<number | undefined>) => ({
+  id: did,
+  capabilities: limits.map((limit, index) => ({ name: `scope:${index}`, attestations: [{ vc: { credentialSubject: { id: did, capability: `scope:${index}`, ...(limit === undefined ? {} : { maxDelegationDepth: limit }) } } }] })),
+});
+const depthOk = { resolveCard: async (did: string) => cardOf(did, 3) };
 const claims = (jws: string): Record<string, unknown> => JSON.parse(Buffer.from(jws.split('.')[1]!, 'base64url').toString('utf8')) as Record<string, unknown>;
 
 describe('handOff: an agent hands work on, signing the link itself', () => {
   it('starts a hand-off of its own: entry, link, its own list, then the copy', async () => {
     const { fetch, seen } = helix();
-    const { link, chain } = await handOff({ helixUrl: `${HELIX}/`, signer: agent, invoker: RECEIVER, serviceDid: SERVICE, scopes: ['orders:read'], fetch, now: NOW });
+    const { link, chain } = await handOff({ ...depthOk, helixUrl: `${HELIX}/`, signer: agent, invoker: RECEIVER, serviceDid: SERVICE, scopes: ['orders:read'], fetch, now: NOW });
     expect(seen.map((call) => `${call.method} ${call.url.slice(HELIX.length)}`)).toEqual([
       'POST /v1/status-list/entries',
       'GET /v1/status-list/list-agent/unsigned',
@@ -85,7 +91,7 @@ describe('handOff: an agent hands work on, signing the link itself', () => {
       user,
     );
     const { fetch, seen } = helix();
-    const { link, chain } = await handOff({ helixUrl: HELIX, signer: agent, invoker: RECEIVER, scopes: ['orders:read'], chain: [grant], signOwnList: false, caveats: [{ type: 'MaxAmount', limit: '10', currency: 'EUR' }], fetch });
+    const { link, chain } = await handOff({ ...depthOk, helixUrl: HELIX, signer: agent, invoker: RECEIVER, scopes: ['orders:read'], chain: [grant], signOwnList: false, caveats: [{ type: 'MaxAmount', limit: '10', currency: 'EUR' }], fetch });
     expect(seen.map((call) => call.method)).toEqual(['POST', 'POST']);
     expect(link.credentialSubject).toMatchObject({ parentCapability: grant.id, invocationTarget: SERVICE, onBehalfOf: user.did, issuerType: 'agent', caveats: [{ type: 'MaxAmount', limit: '10', currency: 'EUR' }] });
     expect(link.validUntil).toBe(grant.validUntil);
@@ -98,24 +104,78 @@ describe('handOff: an agent hands work on, signing the link itself', () => {
 
   it('refuses what it cannot sign, and names the step Helix refused', async () => {
     const { fetch } = helix();
-    await expect(handOff({ helixUrl: HELIX, signer: agent, invoker: RECEIVER, scopes: ['orders:read'], fetch })).rejects.toThrow(/serviceDid is required/);
+    await expect(handOff({ ...depthOk, helixUrl: HELIX, signer: agent, invoker: RECEIVER, scopes: ['orders:read'], fetch })).rejects.toThrow(/serviceDid is required/);
     const foreign = { credentialSubject: { invoker: 'did:web:someone:else', id: 'urn:zcap:1', invocationTarget: SERVICE } } as unknown as SignedDelegationHop;
-    await expect(handOff({ helixUrl: HELIX, signer: agent, invoker: RECEIVER, scopes: ['orders:read'], chain: [foreign], fetch })).rejects.toThrow(/was given to did:web:someone:else/);
+    await expect(handOff({ ...depthOk, helixUrl: HELIX, signer: agent, invoker: RECEIVER, scopes: ['orders:read'], chain: [foreign], fetch })).rejects.toThrow(/was given to did:web:someone:else/);
     for (const [route, step] of [['POST /v1/status-list/entries', 'entry'], ['PUT /v1/status-list/list-agent', 'list'], ['POST /v1/status-list/links', 'copy']] as const) {
       const refusing = helix({ [route]: () => ({ status: 403, body: { error: { code: 'REVOCATION_FORBIDDEN', message: 'not an agent here' } } }) });
-      const error = await handOff({ helixUrl: HELIX, signer: agent, invoker: RECEIVER, serviceDid: SERVICE, scopes: ['orders:read'], fetch: refusing.fetch }).catch((caught: unknown) => caught);
+      const error = await handOff({ ...depthOk, helixUrl: HELIX, signer: agent, invoker: RECEIVER, serviceDid: SERVICE, scopes: ['orders:read'], fetch: refusing.fetch }).catch((caught: unknown) => caught);
       expect(error).toBeInstanceOf(HandOffError);
       expect(error).toMatchObject({ step, status: 403, message: expect.stringContaining('REVOCATION_FORBIDDEN not an agent here') });
     }
     const bare = helix({ 'POST /v1/status-list/links': () => ({ status: 500, body: undefined }) });
-    await expect(handOff({ helixUrl: HELIX, signer: agent, invoker: RECEIVER, serviceDid: SERVICE, scopes: ['orders:read'], fetch: bare.fetch })).rejects.toMatchObject({ step: 'copy', message: expect.stringMatching(/: 500$/) });
+    await expect(handOff({ ...depthOk, helixUrl: HELIX, signer: agent, invoker: RECEIVER, serviceDid: SERVICE, scopes: ['orders:read'], fetch: bare.fetch })).rejects.toMatchObject({ step: 'copy', message: expect.stringMatching(/: 500$/) });
     const down: HandOffFetch = async () => { throw new TypeError('fetch failed'); };
-    await expect(handOff({ helixUrl: HELIX, signer: agent, invoker: RECEIVER, serviceDid: SERVICE, scopes: ['orders:read'], fetch: down })).rejects.toMatchObject({ step: 'entry', status: undefined, message: 'Helix could not be reached: fetch failed' });
+    await expect(handOff({ ...depthOk, helixUrl: HELIX, signer: agent, invoker: RECEIVER, serviceDid: SERVICE, scopes: ['orders:read'], fetch: down })).rejects.toMatchObject({ step: 'entry', status: undefined, message: 'Helix could not be reached: fetch failed' });
     const odd: HandOffFetch = async () => { throw 'socket closed'; };
-    await expect(handOff({ helixUrl: HELIX, signer: agent, invoker: RECEIVER, serviceDid: SERVICE, scopes: ['orders:read'], fetch: odd })).rejects.toThrow('socket closed');
+    await expect(handOff({ ...depthOk, helixUrl: HELIX, signer: agent, invoker: RECEIVER, serviceDid: SERVICE, scopes: ['orders:read'], fetch: odd })).rejects.toThrow('socket closed');
     // An input the link schema refuses is never sent.
     const quiet = helix();
-    await expect(handOff({ helixUrl: HELIX, signer: agent, invoker: 'receiver', serviceDid: SERVICE, scopes: ['orders:read'], fetch: quiet.fetch })).rejects.toThrow(/invoker must be a DID/);
+    await expect(handOff({ ...depthOk, helixUrl: HELIX, signer: agent, invoker: 'receiver', serviceDid: SERVICE, scopes: ['orders:read'], fetch: quiet.fetch })).rejects.toThrow(/invoker must be a DID/);
     expect(quiet.seen.map((call) => call.url)).toEqual([`${HELIX}/v1/status-list/entries`]);
+  });
+
+  it('checks the delegation depth limits before asking or signing anything', async () => {
+    const user = didKeySigner();
+    const starter = didKeySigner();
+    const grant = await buildDelegationHop(
+      { invoker: starter.did, parentCapability: SERVICE, invocationTarget: SERVICE, allowedAction: ['orders:read'], validUntil: '2026-12-01T00:00:00Z', statusEntry: { type: 'BitstringStatusListEntry', statusPurpose: 'revocation', statusListIndex: '1', statusListCredential: `${HELIX}/v1/status-list/user` }, onBehalfOf: user.did, issuerType: 'user' },
+      user,
+    );
+    const passed = await buildDelegationHop(
+      { invoker: agent.did, parentCapability: grant.id, invocationTarget: SERVICE, allowedAction: ['orders:read'], validUntil: '2026-12-01T00:00:00Z', statusEntry: { type: 'BitstringStatusListEntry', statusPurpose: 'revocation', statusListIndex: '2', statusListCredential: `${HELIX}/v1/status-list/starter` }, onBehalfOf: user.did, issuerType: 'agent' },
+      starter,
+    );
+    const attempt = (cards: Record<string, unknown>, chain?: SignedDelegationHop[]) => {
+      const { fetch, seen } = helix();
+      const promise = handOff({ helixUrl: HELIX, signer: agent, invoker: RECEIVER, scopes: ['orders:read'], fetch, resolveCard: async (did) => cards[did], ...(chain === undefined ? { serviceDid: SERVICE } : { chain }) });
+      return { promise, seen };
+    };
+    // The smallest base visa wins: limits 2 and 0 make 0, and a hand-off needs one link below the agent.
+    const tooDeep = attempt({ [agent.did]: cardOf(agent.did, 2, 0) });
+    await expect(tooDeep.promise).rejects.toMatchObject({ step: 'depth', message: `${agent.did} allows 0 link(s) below it; this link would put 1 below it` });
+    expect(tooDeep.seen).toEqual([]);
+    await expect(attempt({ [agent.did]: cardOf(agent.did, undefined) }).promise).rejects.toMatchObject({ step: 'depth', message: expect.stringContaining('names no delegation depth limit') });
+    await expect(attempt({}).promise).rejects.toMatchObject({ step: 'depth' });
+    // Passing on a chain: the agent that signed the earlier link must allow one more below it, as must this one.
+    await expect(attempt({ [agent.did]: cardOf(agent.did, 3), [starter.did]: cardOf(starter.did, 1) }, [grant, passed]).promise).rejects.toMatchObject({ message: `${starter.did} allows 1 link(s) below it; this link would put 2 below it` });
+    await expect(attempt({ [agent.did]: cardOf(agent.did, 1), [starter.did]: cardOf(starter.did, 2) }, [grant, passed]).promise).resolves.toMatchObject({ chain: [{ id: grant.id }, { id: passed.id }, expect.anything()] });
+    const broken = handOff({ helixUrl: HELIX, signer: agent, invoker: RECEIVER, scopes: ['orders:read'], serviceDid: SERVICE, fetch: helix().fetch, resolveCard: async () => { throw new Error('card host down'); } });
+    await expect(broken).rejects.toMatchObject({ step: 'depth', message: `the card of ${agent.did} could not be read for its delegation depth limit: card host down` });
+    // Left to the service when asked: nothing is read.
+    const { fetch } = helix();
+    await expect(handOff({ helixUrl: HELIX, signer: agent, invoker: RECEIVER, scopes: ['orders:read'], serviceDid: SERVICE, fetch, checkDepth: false })).resolves.toBeDefined();
+  });
+
+  it('reads the card the agent\'s DID document points to by default', async () => {
+    const didWeb = 'did:web:agents.example:planner';
+    const keys = generateKeyPair();
+    const signer = new EnvSigner({ did: didWeb, envVar: 'K', env: { K: keys.privateKey } });
+    const { fetch, seen } = helix({
+      'GET /never': () => ({ status: 404, body: {} }),
+    });
+    const withDocuments: HandOffFetch = async (url, init) => {
+      if (url === 'https://agents.example/planner/did.json') {
+        return { ok: true, status: 200, json: async () => ({ id: didWeb, verificationMethod: [], service: [{ id: '#kya-os-card', type: 'KyaOsEntityCard', serviceEndpoint: 'https://agents.example/planner/card.json' }] }) };
+      }
+      if (url === 'https://agents.example/planner/card.json') return { ok: true, status: 200, json: async () => cardOf(didWeb, 0) };
+      return fetch(url, init);
+    };
+    await expect(handOff({ helixUrl: HELIX, signer, invoker: RECEIVER, serviceDid: SERVICE, scopes: ['orders:read'], fetch: withDocuments })).rejects.toMatchObject({ step: 'depth', message: `${didWeb} allows 0 link(s) below it; this link would put 1 below it` });
+    expect(seen).toEqual([]);
+    const noCard: HandOffFetch = async (url, init) => (url.endsWith('/did.json') ? { ok: true, status: 200, json: async () => ({ id: didWeb, verificationMethod: [] }) } : fetch(url, init));
+    await expect(handOff({ helixUrl: HELIX, signer, invoker: RECEIVER, serviceDid: SERVICE, scopes: ['orders:read'], fetch: noCard })).rejects.toMatchObject({ message: expect.stringContaining('names no delegation depth limit') });
+    const cardGone: HandOffFetch = async (url, init) => (url.endsWith('/card.json') ? { ok: false, status: 404, json: async () => ({}) } : withDocuments(url, init));
+    await expect(handOff({ helixUrl: HELIX, signer, invoker: RECEIVER, serviceDid: SERVICE, scopes: ['orders:read'], fetch: cardGone })).rejects.toMatchObject({ step: 'depth' });
   });
 });

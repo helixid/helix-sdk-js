@@ -41,7 +41,7 @@ describe.skipIf(!haveVerifierFixtures)('who a chain acts on behalf of', () => {
     );
 
   /** The fixture's agent card, re-made for another DID with capabilities the Helix fixture issuer attests. */
-  const cardFor = async (name: string, capabilities: string[], extra: Record<string, unknown> = {}): Promise<Record<string, unknown>> => {
+  const cardFor = async (name: string, capabilities: string[], extra: Record<string, unknown> = {}, depth: number | null = 3): Promise<Record<string, unknown>> => {
     const { responsibleParty: _party, ...template } = env.cards['attested'] as { capabilities: Array<{ attestations: Array<{ vc: Record<string, unknown> }> }> } & Record<string, unknown>;
     void _party;
     const { proof: _proof, ...vc } = template.capabilities[0]!.attestations[0]!.vc;
@@ -49,7 +49,15 @@ describe.skipIf(!haveVerifierFixtures)('who a chain acts on behalf of', () => {
     const attested = await Promise.all(
       capabilities.map(async (capability, index) => ({
         name: capability,
-        attestations: [{ vc: await signDataIntegrity({ ...vc, id: `urn:uuid:00000000-0000-4000-8000-0000000f9${index}01`, credentialSubject: { id: did(name), capability } }, signerOf('helix'), '2026-05-01T00:00:00Z') }],
+        attestations: [
+          {
+            vc: await signDataIntegrity(
+              { ...vc, id: `urn:uuid:00000000-0000-4000-8000-0000000f9${index}01`, credentialSubject: { id: did(name), capability, ...(depth === null ? {} : { maxDelegationDepth: depth + index }) } },
+              signerOf('helix'),
+              '2026-05-01T00:00:00Z',
+            ),
+          },
+        ],
       })),
     );
     return { ...template, id: did(name), kid: env.keys[name]!.kid, capabilities: attested, ...extra };
@@ -119,11 +127,12 @@ describe.skipIf(!haveVerifierFixtures)('who a chain acts on behalf of', () => {
     };
 
     it('verifies when the first link\'s issuer publishes no card, and says who the chain is for', async () => {
-      const result = await run(await chain(), { [did('agent')]: env.cards['attested'] });
+      const parentCard = await cardFor('parent', ['read:orders']);
+      const result = await run(await chain(), { [did('agent')]: env.cards['attested'], [did('parent')]: parentCard });
       expect(result).toMatchObject({ ok: true, level: 'L3', effectiveScopes: ['read:orders', 'write:orders'] });
       expect(result.chainSummary).toMatchObject({ onBehalfOf: did('owner'), startedBy: 'user', responsibleParty: did('owner') });
       // Required: the same chain passes, and the fixture's own links (which name neither field) no longer do.
-      expect((await run(await chain(), { [did('agent')]: env.cards['attested'] }, { requireLinkOrigin: true })).ok).toBe(true);
+      expect((await run(await chain(), { [did('agent')]: env.cards['attested'], [did('parent')]: parentCard }, { requireLinkOrigin: true })).ok).toBe(true);
       const bare = await run([fixtureRoot!, fixtureLeaf!], { [did('agent')]: env.cards['attested'] }, { requireLinkOrigin: true });
       expect([bare.ok, bare.reasons]).toEqual([false, [ReasonCodes.LINK_ORIGIN_MISMATCH, ReasonCodes.LINK_ORIGIN_MISMATCH]]);
       expect((await run([fixtureRoot!, fixtureLeaf!], { [did('agent')]: env.cards['attested'] })).ok).toBe(true);
@@ -140,9 +149,10 @@ describe.skipIf(!haveVerifierFixtures)('who a chain acts on behalf of', () => {
       expect([down.reasons, down.messages[0]]).toEqual([[ReasonCodes.CARD_UNRESOLVABLE], `the card of the first link's issuer ${did('owner')} could not be read: card host down`]);
       const { resolveCard: _none, ...withoutSeam } = fixtureSeams(env, base.seams, base.now);
       void _none;
-      // With no card seam a did:key is taken as the user it says it is; an agent's card cannot be read at all.
+      // With no card seam a did:key is taken as the user it says it is, but no agent's card can be read: not even
+      // that of the agent which signed the second link, whose delegation depth limit the service must see.
       const noSeam = await verifier.verify({ ...(base.input as object), chain: links } as never, withoutSeam, base.options as never);
-      expect([noSeam.ok, noSeam.reasons]).toEqual([true, []]);
+      expect([noSeam.ok, noSeam.reasons, noSeam.messages[0]]).toEqual([false, [ReasonCodes.CARD_UNRESOLVABLE], `no resolveCard seam: whether hop 1's issuer ${did('parent')} is an agent cannot be read`]);
       const started = await link('parent', firstLinkInput({ invoker: did('agent'), invocationTarget: SERVICE, allowedAction: ['read:orders'], validUntil: '2026-12-01T00:00:00Z', statusEntry: fixtureLeaf!.credentialStatus as never }, did('parent')));
       const { responsibleParty: _party, ...ownCard } = env.cards['attested'] as Record<string, unknown>;
       void _party;
@@ -150,6 +160,47 @@ describe.skipIf(!haveVerifierFixtures)('who a chain acts on behalf of', () => {
       void _again;
       const noSeamAgent = await verifier.verify({ ...(base.input as object), chain: [started], card: ownCard } as never, freshSeams, base.options as never);
       expect([noSeamAgent.reasons, noSeamAgent.messages[0]]).toEqual([[ReasonCodes.CARD_UNRESOLVABLE], `no resolveCard seam: whether the first link's issuer ${did('parent')} is an agent cannot be read`]);
+    });
+  });
+
+  describe('the delegation depth limit in base visas', () => {
+    const parentGrant = (): Promise<Hop> => link('owner', { invoker: did('parent'), allowedAction: ['read:orders'], validUntil: '2027-01-01T00:00:00Z', onBehalfOf: did('owner'), issuerType: 'user' });
+    const under = (root: Hop): Promise<Hop> => link('parent', { invoker: did('agent'), parentCapability: root.id, allowedAction: ['read:orders'], onBehalfOf: did('owner'), issuerType: 'agent' });
+    const handOff = (): Promise<Hop> =>
+      link('parent', firstLinkInput({ invoker: did('agent'), invocationTarget: SERVICE, allowedAction: ['read:orders'], validUntil: '2026-12-01T00:00:00Z', statusEntry: fixtureLeaf!.credentialStatus as never }, did('parent')));
+    const { responsibleParty: _party, ...callerCard } = (haveVerifierFixtures ? env.cards['attested'] : {}) as Record<string, unknown>;
+    void _party;
+
+    it('takes the smallest limit among the agent\'s base visas, and refuses links beyond it', async () => {
+      const root = await parentGrant();
+      // Base visas of 0 and 1: the smallest, 0, is the limit, and the agent signed a link with one below it.
+      const strict = await run([root, await under(root)], { [did('agent')]: callerCard, [did('parent')]: await cardFor('parent', ['read:orders', 'write:orders'], {}, 0) });
+      expect([strict.ok, strict.reasons, strict.messages[0]]).toEqual([false, [ReasonCodes.DELEGATION_DEPTH_EXCEEDED], `${did('parent')} allows 0 link(s) below it; hop 1 puts 1 below it`]);
+      expect((await run([root, await under(root)], { [did('agent')]: callerCard, [did('parent')]: await cardFor('parent', ['read:orders'], {}, 1) })).ok).toBe(true);
+      // A hand-off counts its first link too: an agent with a limit of 0 cannot start one.
+      const zero = await run([await handOff()], { [did('agent')]: callerCard, [did('parent')]: await cardFor('parent', ['read:orders'], {}, 0) });
+      expect([zero.reasons, zero.messages[0]]).toEqual([[ReasonCodes.DELEGATION_DEPTH_EXCEEDED], `${did('parent')} allows 0 link(s) below it; hop 0 puts 1 below it`]);
+      expect((await run([await handOff()], { [did('agent')]: callerCard, [did('parent')]: await cardFor('parent', ['read:orders'], {}, 1) })).ok).toBe(true);
+    });
+
+    it('refuses an agent that signed a link and names no limit, or whose card cannot be read', async () => {
+      const root = await parentGrant();
+      const none = await run([root, await under(root)], { [did('agent')]: callerCard, [did('parent')]: await cardFor('parent', ['read:orders'], {}, null) });
+      expect([none.reasons, none.messages[0]]).toEqual([[ReasonCodes.DELEGATION_DEPTH_UNKNOWN], `${did('parent')}, which signed hop 1, names no delegation depth limit in its base visas`]);
+      const startNone = await run([await handOff()], { [did('agent')]: callerCard, [did('parent')]: await cardFor('parent', ['read:orders'], {}, null) });
+      expect(startNone.reasons).toEqual([ReasonCodes.DELEGATION_DEPTH_UNKNOWN]);
+      const missing = await run([root, await under(root)], { [did('agent')]: callerCard });
+      expect([missing.reasons, missing.messages[0]]).toEqual([[ReasonCodes.LINK_ORIGIN_MISMATCH], `hop 1 says an agent issued it, but ${did('parent')} publishes no Entity Card`]);
+      const down = await run([root, await under(root)], {}, {}, { resolveCard: async (subject) => { if (subject === did('parent')) throw new Error('card host down'); return subject === did('agent') ? callerCard : undefined; } });
+      expect([down.reasons, down.messages[0]]).toEqual([[ReasonCodes.CARD_UNRESOLVABLE], `the card of hop 1's issuer ${did('parent')} could not be read: card host down`]);
+      const service = await run([root, await under(root)], { [did('agent')]: callerCard, [did('parent')]: await cardFor('parent', ['read:orders'], { entityType: 'mcp' }) });
+      expect([service.reasons, service.messages[0]]).toEqual([[ReasonCodes.LINK_ORIGIN_MISMATCH], `hop 1 says an agent issued it, but ${did('parent')} is a mcp`]);
+      // A base visa whose own signature fails names no limit the service may trust.
+      const forged = await cardFor('parent', ['read:orders'], {}, 3);
+      const visa = (forged['capabilities'] as Array<{ attestations: Array<{ vc: { credentialSubject: Record<string, unknown> } }> }>)[0]!.attestations[0]!.vc;
+      visa.credentialSubject['maxDelegationDepth'] = 5;
+      const tampered = await run([root, await under(root)], { [did('agent')]: callerCard, [did('parent')]: forged });
+      expect(tampered.reasons).toEqual([ReasonCodes.DELEGATION_DEPTH_UNKNOWN]);
     });
   });
 
