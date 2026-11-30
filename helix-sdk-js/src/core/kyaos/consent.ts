@@ -36,6 +36,11 @@
  * - The steps on their own: {@link awaitConsentHop} (the grant once the user
  *   approved, checked by {@link verifyConsentHop}) and
  *   {@link findConsentGrants} (the live grants Helix holds for this agent).
+ * - {@link withdrawConsent}: the user tells the agent to stop; the agent
+ *   withdraws the grant in a request it signs.
+ *
+ * Both sides: {@link listConsentGrants} lists the grants the signer may read
+ * (an agent, those given to it; a service, those given at it).
  *
  * Every request carries a JWS, never key material; signing goes through the
  * Signer.
@@ -185,6 +190,7 @@ export async function createConsentRequest(options: CreateConsentRequestOptions)
 
 export interface WithdrawConsentOptions {
   helixUrl: string;
+  /** The Signer of the service the grant was given at, or of the agent it was given to. */
   signer: Signer;
   consentId: string;
   fetch?: ConsentFetch | undefined;
@@ -199,7 +205,12 @@ export interface WithdrawnConsent {
   revoked: string[];
 }
 
-/** Service side: `POST /v1/consent/withdrawals`. Helix revokes the grant `consentId` names under the user's key. */
+/**
+ * `POST /v1/consent/withdrawals`: Helix revokes the grant `consentId` names
+ * under the user's key. Signed by the service the grant was given at (the
+ * user withdrew in its settings) or by the agent it was given to (the user
+ * said so in chat).
+ */
 export async function withdrawConsent(options: WithdrawConsentOptions): Promise<WithdrawnConsent> {
   const audience = `${trimSlash(options.helixUrl)}/v1/consent/withdrawals`;
   const request = await signedRequest({ consentId: options.consentId }, options.signer, CONSENT_WITHDRAWAL_TYP, audience, options.now ?? Date.now());
@@ -377,6 +388,64 @@ export async function findConsentGrants(options: FindConsentGrantsOptions): Prom
       grants.push(await verifyConsentHop(candidate, { agentDid: options.agentDid, serviceDid: options.serviceDid, now }));
     } catch {
       // Not a grant this agent can carry here: left out, as if Helix had not returned it.
+    }
+  }
+  return grants;
+}
+
+export interface ListConsentGrantsOptions {
+  /** Helix's API base URL. */
+  helixUrl: string;
+  /**
+   * Who reads, and so what is returned. An agent's Signer reads grants
+   * given to that agent; a service's Signer reads grants its users gave at
+   * it. Nobody reads anyone else's.
+   */
+  signer: Signer;
+  /** An agent: only grants at this service. Not for a service, which reads grants at itself. */
+  serviceDid?: string | undefined;
+  /** The service's own id for the user: required for a service, and for an agent it narrows to that user (with `serviceDid`). */
+  serviceUserId?: string | undefined;
+  /** A service: only grants given to this agent. */
+  agentDid?: string | undefined;
+  fetch?: ConsentFetch | undefined;
+  now?: number | undefined;
+}
+
+/**
+ * `POST /v1/consent/grants`: the live grants the signer may read, newest
+ * first, each checked like a new one ({@link verifyConsentHop}) for the agent
+ * and service it names; one that fails, or that names neither the signer as
+ * its agent nor as its service, is left out.
+ *
+ * - An agent lists what users gave it: `listConsentGrants({helixUrl, signer})`,
+ *   or at one service (`serviceDid`), or one user there (`serviceUserId`).
+ * - A service lists what one of its users gave at it:
+ *   `listConsentGrants({helixUrl, signer, serviceUserId})`, or to one agent
+ *   (`agentDid`).
+ */
+export async function listConsentGrants(options: ListConsentGrantsOptions): Promise<ConsentHop[]> {
+  const now = options.now ?? Date.now();
+  const audience = `${trimSlash(options.helixUrl)}/v1/consent/grants`;
+  const body = {
+    ...(options.serviceDid === undefined ? {} : { serviceDid: options.serviceDid }),
+    ...(options.serviceUserId === undefined ? {} : { serviceUserId: options.serviceUserId }),
+    ...(options.agentDid === undefined ? {} : { agentDid: options.agentDid }),
+  };
+  const request = await signedRequest(body, options.signer, CONSENT_LOOKUP_TYP, audience, now);
+  const response = await post(options.fetch ?? defaultFetch, audience, request);
+  if (!response.ok) throw refusal(ConsentReasons.LOOKUP_REFUSED, 'Helix refused the grant listing', response.status, response.body);
+  const found = (response.body as { grants?: unknown } | undefined)?.grants;
+  const grants: ConsentHop[] = [];
+  for (const candidate of Array.isArray(found) ? found : []) {
+    const subject = (candidate as { credentialSubject?: { invoker?: unknown; invocationTarget?: unknown } } | null)?.credentialSubject;
+    const agentDid = subject?.invoker;
+    const serviceDid = subject?.invocationTarget;
+    if (typeof agentDid !== 'string' || typeof serviceDid !== 'string' || (agentDid !== options.signer.did && serviceDid !== options.signer.did)) continue;
+    try {
+      grants.push(await verifyConsentHop(candidate, { agentDid, serviceDid, now }));
+    } catch {
+      // Not a grant: left out, as if Helix had not returned it.
     }
   }
   return grants;

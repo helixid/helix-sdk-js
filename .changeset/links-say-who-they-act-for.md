@@ -65,3 +65,20 @@ Consent is one grant, and one call runs the loop.
   `windowSeconds` is the longest the user may allow; the user chooses that
   or less on the consent page. The order-management sample no longer reads
   `KYAOS_CONSENT_HOP_LIFETIME_SECONDS`.
+
+Hand-offs and grant listing.
+
+`@helixid/sdk-js`
+
+- **`kyaos.handOff(options)`.** An agent hands work to another agent and
+  signs the link itself: it takes an entry on its own list (a request it
+  signs, `STATUS_ENTRY_REQUEST_TYP`), signs the link (a hand-off of its own,
+  or a link under a chain it holds, on behalf of whoever started it), signs
+  its own list when it holds its own key, and hands Helix the copy
+  (`LINK_COPY_REQUEST_TYP`). Returns the link and the chain to carry.
+  `HandOffError` names the step Helix refused.
+- **`kyaos.consent.listConsentGrants(options)`.** An agent lists the grants
+  given to it (all, at one service, or one user there); a service lists the
+  grants one of its users gave at it.
+- `withdrawConsent` may be signed by the agent a grant was given to (the
+  user said so in chat), as well as by the service.

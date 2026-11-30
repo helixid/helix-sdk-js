@@ -241,6 +241,34 @@ describe('agent side', () => {
   });
 });
 
+describe('listConsentGrants: what an agent was given, or what a service\'s user gave at it', () => {
+  it('signs the listing as the reader, and keeps only grants naming the reader as agent or service', async () => {
+    const mine = await hop();
+    const otherAgent = await hop({ invoker: 'did:web:someone:else' });
+    const { fetch, calls } = helix({ [`POST ${HELIX}/v1/consent/grants`]: () => ({ status: 200, body: { grants: [mine, otherAgent, { not: 'a grant' }, null, { credentialSubject: { invoker: AGENT } }] } }) });
+    // An agent: everything given to it, or at one service, or one user there.
+    expect((await consent.listConsentGrants({ helixUrl: `${HELIX}/`, signer: agentSigner, fetch })).map((grant) => grant.id)).toEqual([mine.id]);
+    expect(claimsOf(calls[0]!.request!)).toEqual(expect.objectContaining({ iss: AGENT, aud: `${HELIX}/v1/consent/grants` }));
+    expect(claimsOf(calls[0]!.request!)).not.toHaveProperty('serviceDid');
+    await consent.listConsentGrants({ helixUrl: HELIX, signer: agentSigner, serviceDid: SERVICE, serviceUserId: 'u1', fetch, now: Date.now() });
+    expect(claimsOf(calls[1]!.request!)).toMatchObject({ serviceDid: SERVICE, serviceUserId: 'u1' });
+    expect(readJwsHeader(calls[1]!.request!).typ).toBe(consent.CONSENT_LOOKUP_TYP);
+    // A service: what its user gave at it, to any agent here (both grants name it as their service).
+    expect((await consent.listConsentGrants({ helixUrl: HELIX, signer: serviceSigner, serviceUserId: 'u1', agentDid: AGENT, fetch })).map((grant) => grant.id)).toEqual([mine.id, otherAgent.id]);
+    expect(claimsOf(calls[2]!.request!)).toMatchObject({ iss: SERVICE, serviceUserId: 'u1', agentDid: AGENT });
+    const empty = helix({ [`POST ${HELIX}/v1/consent/grants`]: () => ({ status: 200, body: {} }) });
+    expect(await consent.listConsentGrants({ helixUrl: HELIX, signer: agentSigner, fetch: empty.fetch })).toEqual([]);
+    const refused = helix({ [`POST ${HELIX}/v1/consent/grants`]: () => ({ status: 400, body: { error: { code: 'CONSENT_REQUEST_INVALID' } } }) });
+    await expect(consent.listConsentGrants({ helixUrl: HELIX, signer: serviceSigner, fetch: refused.fetch })).rejects.toMatchObject({ reason: 'consent_lookup_refused', helixCode: 'CONSENT_REQUEST_INVALID' });
+  });
+
+  it('the agent withdraws a grant on the user\'s word, in a request it signs', async () => {
+    const { fetch, calls } = helix({ [`POST ${HELIX}/v1/consent/withdrawals`]: () => ({ status: 200, body: { consentId: 'urn:zcap:1', userDid: user.did, revoked: ['urn:zcap:1'] } }) });
+    expect(await consent.withdrawConsent({ helixUrl: HELIX, signer: agentSigner, consentId: 'urn:zcap:1', fetch })).toEqual({ consentId: 'urn:zcap:1', userDid: user.did, revoked: ['urn:zcap:1'] });
+    expect(claimsOf(calls[0]!.request!)).toMatchObject({ iss: AGENT, consentId: 'urn:zcap:1' });
+  });
+});
+
 describe('ConsentGrants: the grants an agent holds, in memory, per user and service', () => {
   it('keeps a grant per user and service until it ends, and the link a user has not answered yet', async () => {
     let now = Date.now();
