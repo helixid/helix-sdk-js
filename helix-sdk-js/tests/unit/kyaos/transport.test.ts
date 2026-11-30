@@ -206,6 +206,11 @@ describe('helixTransport', () => {
     const gone = helixTransport(`${ORIGIN}/mcp`, { signer: agent, resolveDid, fetch: empty });
     expect((await exchange(gone, { jsonrpc: '2.0', id: 9, method: 'tools/list' }))[0]).toMatchObject({ id: 9, error: { message: 'the service answered 502' } });
     expect((await exchange(gone, call(1, 'lookup_order')))[0]).toMatchObject({ error: { message: 'the service answered 502 without an answer to the call' } });
+    // A refused request that is not a tool call, with a body that is no JSON-RPC message: the request gets an error.
+    const listRefused: TransportFetch = async (url, init) => (url === `${ORIGIN}/mcp` ? response(401, JSON.stringify({ error: 'unauthorized' })) : fetch(url, init));
+    const unauthorised = helixTransport(`${ORIGIN}/mcp`, { signer: agent, resolveDid, fetch: listRefused });
+    expect(await exchange(unauthorised, { jsonrpc: '2.0', id: 7, method: 'tools/list' })).toEqual([{ jsonrpc: '2.0', id: 7, error: { code: -32603, message: 'the service answered 401' } }]);
+    expect(await exchange(unauthorised, { jsonrpc: '2.0', method: 'notifications/initialized' })).toEqual([]);
     const refusing: TransportFetch = async (url, init) => (url === `${ORIGIN}/mcp` ? response(403, JSON.stringify({ error: 'forbidden' })) : fetch(url, init));
     expect((await exchange(helixTransport(`${ORIGIN}/mcp`, { signer: agent, resolveDid, fetch: refusing }), call(1, 'lookup_order')))[0]).toMatchObject({ error: { message: 'the service answered 403' } });
   });

@@ -250,8 +250,12 @@ export class HelixTransport {
         return;
       }
       const { status, messages } = await this.#post(message);
-      if (messages.length === 0 && status >= 400) throw new Error(`the service answered ${status}`);
-      for (const answer of messages) this.#deliver(answer);
+      // Only JSON-RPC messages go to the client. A refusal whose body is not one (the gate's 401 or 403 JSON) answers the
+      // request with an error, so the client is never left waiting for it.
+      const rpc = messages.filter((answer) => answer !== null && typeof answer === 'object' && answer.jsonrpc === '2.0');
+      const answered = message.id === undefined || rpc.some((answer) => answer.id === message.id);
+      if (!answered && status >= 400) throw new Error(`the service answered ${status}`);
+      for (const answer of rpc) this.#deliver(answer);
     } catch (error) {
       const failure = error instanceof Error ? error : new Error(String(error));
       if (message.id !== undefined) {
