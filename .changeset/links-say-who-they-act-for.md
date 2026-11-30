@@ -99,3 +99,24 @@ The delegation depth limit sits in the agent's base visas (Harish, 30 Nov).
   agent that signed a link of the chain it passes on, and signs nothing that
   would go too deep (`HandOffError` step `depth`). `cardDepthLimit` reads a
   card's limit. `checkDepth: false` leaves the check to the service.
+
+The signing transport (item 11).
+
+`@helixid/sdk-js`
+
+- **`helixTransport(url, options)`** for the official MCP client
+  (`client.connect(helixTransport(url))`). It signs every tool call with the
+  agent's key from the environment (`HELIX_AGENT_DID` with
+  `HELIX_SIGNING_KEY` or `HELIX_API_KEY`). It reads the service DID from
+  `/.well-known/mcp` and checks the service's signed answers when the service
+  says it signs them. Consent runs inside: the call returns a tool result with
+  the link, and the next call carries the grant. It speaks MCP's Streamable
+  HTTP (JSON or event-stream answers, the session id carried).
+
+`@helixid/mcp-middleware`
+
+- **The gate serves `/.well-known/mcp`** at the origin of `resource` whenever
+  it knows its DID: the DID, the MCP endpoint, and whether it signs its
+  answers (`capabilities.proofs`, from the KYA-OS layer). `wellKnown: false`
+  turns it off; an object sets the document's other members.
+  `gate.wellKnown` is the document.

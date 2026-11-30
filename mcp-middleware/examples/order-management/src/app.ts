@@ -127,6 +127,8 @@ export function createOrderServer(options: OrderServerOptions): Server {
     audit: options.audit ?? false,
     ...(kyaos ? { kyaos } : {}),
     ...(options.onServerError ? { onServerError: options.onServerError } : {}),
+    // This sample serves its own discovery document (`wellKnown`, from the environment), so the gate serves none.
+    wellKnown: false,
   });
 
   const identity = options.identity ? serveIdentity(options.identity) : undefined;

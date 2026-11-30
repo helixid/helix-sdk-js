@@ -170,6 +170,9 @@ export {
 // agent runtime takes (a request proof: kyaos.verifier.signRequestProof), and the custody API client;
 // story C-E: rotateKey (a new self-custody key, only its public half registered).
 export * as custody from './core/custody/index.js';
+// The signing transport for the official MCP client: every tool call signed, consent handled inside.
+export { helixTransport, HelixTransport } from './core/kyaos/transport.js';
+export type { HelixTransportOptions } from './core/kyaos/transport.js';
 export { EnvSigner, HelixCustodialSigner, HelixCustodyClient, helixInit, activateAgent, checkOwnHosting, changeToSelfCustody, rotateKey, reissueHop, rotationProof } from './core/custody/index.js';
 export type { Signer, HelixInitOptions, HelixInitResult, HelixCustodialSignerOptions, KeyCustodyMode, DidHostingMode, CustodyLabel, RotateKeyOptions, HopReissueResult } from './core/custody/index.js';
 

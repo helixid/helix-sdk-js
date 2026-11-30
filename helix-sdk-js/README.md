@@ -67,6 +67,34 @@ The service side is one line, `helixMcpGate` in
 [`@helixid/mcp-middleware`](../mcp-middleware). It verifies each call
 in-process and sends audit by itself.
 
+### Agents written in code: the signing transport
+
+With the official MCP client, connect through `helixTransport` and write
+nothing else for HelixID:
+
+```ts
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { helixTransport } from '@helixid/sdk-js';
+
+const client = new Client({ name: 'travel-agent', version: '1.0.0' });
+await client.connect(helixTransport('https://orders.example/mcp'));
+const result = await client.callTool({ name: 'lookup_order', arguments: { orderId: 'o-1' } });
+```
+
+- The agent's identity comes from the environment: `HELIX_AGENT_DID` with
+  `HELIX_SIGNING_KEY` or `HELIX_API_KEY`.
+- The service's DID is read from its `/.well-known/mcp`, which
+  `helixMcpGate` serves. There is no `TARGET_SERVICE` to set.
+- When the service says it signs its answers, each answer is checked. An
+  answer whose signature does not hold is an error, never handed to your
+  code.
+- When the service needs a user's consent, the call returns a normal tool
+  result asking the user to open the link and approve, then ask again. A
+  chat agent's model shows it. The next call carries the grant.
+
+Frameworks that only take a URL cannot use it: they never hand over a
+transport.
+
 ### Acting for a user
 
 When a service needs the user's consent it answers the call with a link to

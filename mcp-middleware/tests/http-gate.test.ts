@@ -193,6 +193,40 @@ function fakeKyaOs(answers: { start?: (authorize: () => Promise<unknown>) => Pro
   } as unknown as KyaOsRuntime;
 }
 
+describe('helixMcpGate serves /.well-known/mcp', () => {
+  async function get(gate: ReturnType<typeof helixMcpGate>, path: string, method = 'GET') {
+    const server = createServer((req, res) => gate(req, res, () => res.writeHead(404).end('next')));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}${path}`, { method });
+      return { status: response.status, body: method === 'HEAD' ? '' : await response.text() };
+    } finally {
+      server.close();
+    }
+  }
+
+  it('names this server\'s DID and its MCP endpoint, with no proofs unless the KYA-OS layer signs answers', async () => {
+    const gate = helixMcpGate({ resource: 'https://orders.example/mcp', serviceDid: SERVICE, validateOAuthToken: async () => ({ sub: 'u' }), audit: false });
+    expect(gate.wellKnown).toMatchObject({ serverDid: SERVICE, endpoints: { tools: 'https://orders.example/mcp' }, capabilities: { proofs: false } });
+    const answer = await get(gate, '/.well-known/mcp');
+    expect(answer.status).toBe(200);
+    expect(JSON.parse(answer.body)).toEqual(gate.wellKnown);
+    expect((await get(gate, '/.well-known/mcp', 'HEAD')).status).toBe(200);
+    // Other paths still go on to the host.
+    expect((await get(gate, '/elsewhere')).body).toBe('next');
+  });
+
+  it('takes the DID from the verifier\'s settings, and serves nothing when it knows none or is told not to', async () => {
+    expect(helixMcpGate({ resource: 'https://orders.example/mcp', verifier: { serviceDid: SERVICE }, env: {}, audit: false }).wellKnown?.serverDid).toBe(SERVICE);
+    const anonymous = helixMcpGate({ resource: 'https://orders.example/mcp', validateOAuthToken: async () => ({ sub: 'u' }), audit: false });
+    expect(anonymous.wellKnown).toBeUndefined();
+    expect((await get(anonymous, '/.well-known/mcp')).body).toBe('next');
+    expect(helixMcpGate({ resource: 'https://orders.example/mcp', serviceDid: SERVICE, wellKnown: false, validateOAuthToken: async () => ({ sub: 'u' }), audit: false }).wellKnown).toBeUndefined();
+    const described = helixMcpGate({ resource: 'https://orders.example/mcp', serviceDid: SERVICE, wellKnown: { statusListCredential: 'https://orders.example/status/1' }, validateOAuthToken: async () => ({ sub: 'u' }), audit: false });
+    expect(described.wellKnown?.statusListCredential).toBe('https://orders.example/status/1');
+  });
+});
+
 describe('helixMcpGate with the KYA-OS layer', () => {
   it('opens the handshake to anonymous agents, refuses a bad credential on it, and answers it through req.helixMcp', async () => {
     const kyaos = fakeKyaOs({});

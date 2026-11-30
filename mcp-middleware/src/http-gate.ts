@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { kyaos as sdk } from '@helixid/sdk-js';
 import { type McpAuditTrail, type ToolCallAudit } from './audit.js';
 import { runAuditedTool, type AuditedToolResult } from './audit-delivery.js';
+import { createWellKnownMcp, type WellKnownMcpConfig, type WellKnownMcpDocument } from './well-known.js';
 import { createGateAudit, isAuditTrail, type GateAudit, type GateAuditCheck, type GateAuditSettings } from './gate-audit.js';
 import { delegationContextOf, runWithDelegation, type DelegationContext } from './delegation/outbound.js';
 import { AuthorizationServerUnavailableError } from './errors.js';
@@ -61,6 +62,14 @@ export interface HelixMcpGateOptions extends MCPMiddlewareOptions {
   trustProxy?: boolean;
   /** Called for errors that are not the caller's fault (answered 500, or 503 when an authorization server is down). */
   onServerError?: (error: unknown) => void;
+  /**
+   * The `/.well-known/mcp` discovery document, served by the gate at the
+   * origin of `resource`: an agent reads this server's DID there (the SDK's
+   * signing transport does), and whether it signs its answers. On by default
+   * whenever the gate knows its DID (`serviceDid`, or the verifier's);
+   * `false` turns it off, and an object sets the document's other members.
+   */
+  wellKnown?: false | Omit<WellKnownMcpConfig, 'serverDid' | 'publicOrigin' | 'toolsEndpoint' | 'kyaos'> | undefined;
 }
 
 /** What the gate hands the MCP handler behind it, on `req.helixMcp`. */
@@ -92,6 +101,8 @@ export type HelixMcpGate = ((req: GatedRequest, res: ServerResponse, next: GateN
   readonly metadata: ProtectedResourceMetadata;
   readonly metadataUrl: string;
   readonly mcpPath: string;
+  /** The `/.well-known/mcp` document the gate serves, or undefined when it serves none. */
+  wellKnown: WellKnownMcpDocument | undefined;
   /** The trail the gate records through, or undefined when audit is off. */
   readonly audit: McpAuditTrail | undefined;
   /** The startup check of the built-in audit, one result per address; empty for a trail of your own or `audit: false`. */
@@ -177,7 +188,7 @@ const isBuiltVerifier = (value: unknown): boolean => typeof (value as { verifyCa
  * message is verified. Any other path goes to `next()`.
  */
 export function helixMcpGate(options: HelixMcpGateOptions): HelixMcpGate {
-  const { resource, authorizationServers, resourceName, scopesSupported, audit: auditOption, kyaos, env, maxBodyBytes, trustProxy, onServerError, ...auth } = options;
+  const { resource, authorizationServers, resourceName, scopesSupported, audit: auditOption, kyaos, env, maxBodyBytes, trustProxy, onServerError, wellKnown: wellKnownOption, ...auth } = options;
   // Audit: a trail of the host's own, none, or the one the gate builds and checks by itself.
   let ownAudit: GateAudit | undefined;
   if (auditOption !== false && !isAuditTrail(auditOption)) {
@@ -384,12 +395,26 @@ export function helixMcpGate(options: HelixMcpGateOptions): HelixMcpGate {
     else await serve();
   };
 
+  // The discovery document: this server's DID at the origin agents connect to, and whether it signs its answers.
+  const serverDid = auth.serviceDid ?? auth.expectedTargetService ?? (auth.verifier as { serviceDid?: string } | undefined)?.serviceDid;
+  const wellKnown =
+    wellKnownOption === false || serverDid === undefined
+      ? undefined
+      : createWellKnownMcp({
+          ...(wellKnownOption ?? {}),
+          serverDid,
+          publicOrigin: new URL(resource).origin,
+          toolsEndpoint: resource,
+          ...(typeof kyaos?.describe === 'function' ? { kyaos: kyaos.describe() } : {}),
+        });
+
   const gate = (req: GatedRequest, res: ServerResponse, next: GateNext): void => {
     const path = new URL(req.url ?? '/', 'http://localhost').pathname;
     if (path === metadataPath && req.method === 'GET') {
       sendJson(res, 200, metadata);
       return;
     }
+    if (wellKnown?.handle(req, res)) return;
     if (path !== mcpPath) {
       next();
       return;
@@ -401,5 +426,5 @@ export function helixMcpGate(options: HelixMcpGateOptions): HelixMcpGate {
     }
     handle(req, res, next).catch((error: unknown) => serverError(res, error));
   };
-  return Object.assign(gate, { guard, metadata, metadataUrl, mcpPath, audit, auditReady });
+  return Object.assign(gate, { guard, metadata, metadataUrl, mcpPath, wellKnown: wellKnown?.document, audit, auditReady });
 }
