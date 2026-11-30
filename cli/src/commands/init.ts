@@ -38,9 +38,17 @@ export function nextSteps(signingKeyFile: string, envVar = 'HELIX_SIGNING_KEY'):
     `  1. ${signingKeyFile} is secret: it holds the agent's private key. Keep it on this host, out of version control and out of logs.`,
     `  2. It sets the two variables the SDK reads, HELIX_AGENT_DID and ${envVar}. Load it where the agent runs, for example:`,
     `       set -a; . ${signingKeyFile}; set +a`,
-    '  3. In code, nothing else to pass:',
-    "       const signer = await EnvSigner.fromEnv();            // @helixid/sdk-js",
-    '       signer = EnvSigner.from_env()                         # helix-sdk (Python)',
+    ...(envVar === 'HELIX_SIGNING_KEY'
+      ? [
+          '  3. In code, nothing else to pass:',
+          '       const signer = await EnvSigner.fromEnv();            // @helixid/sdk-js',
+          '       signer = EnvSigner.from_env()                         # helix-sdk (Python)',
+        ]
+      : [
+          "  3. In code, name the key's variable:",
+          `       const signer = await EnvSigner.fromEnv({ envVar: '${envVar}' }); // @helixid/sdk-js`,
+          `       signer = EnvSigner.from_env(env_var="${envVar}")    # helix-sdk (Python)`,
+        ]),
   ];
 }
 
