@@ -120,3 +120,14 @@ The signing transport (item 11).
   answers (`capabilities.proofs`, from the KYA-OS layer). `wellKnown: false`
   turns it off; an object sets the document's other members.
   `gate.wellKnown` is the document.
+
+No agent identity credential (Harish, 30 Nov).
+
+`@helixid/sdk-js`
+
+- **Breaking: `CredentialStore` names its agent instead of holding an
+  identity credential.** Its data is `{ agentDid, attestations, hops }`;
+  `fromOnboarding({ agentDid, attestations })` takes what `POST /v1/agents`
+  answers now; `presentChain()` returns `{ hops }`; `identity` and
+  `setIdentity` are gone, and `add` refuses an identity credential.
+- `signAttestations` takes `maxDelegationDepth`, written into each base visa.

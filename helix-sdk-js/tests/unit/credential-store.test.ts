@@ -38,10 +38,6 @@ function signer(privateKeyHex: string, did: string, kid = 'key-1'): CredentialSi
 
 const entry = (index: number): BitstringStatusEntry => ({ type: 'BitstringStatusListEntry', statusPurpose: 'revocation', statusListIndex: String(index), statusListCredential: 'https://helix.example/status/1' });
 
-function identity(agentDid = AGENT_DID): StoredCredential {
-  return { id: 'urn:uuid:identity', type: ['VerifiableCredential', 'AgentIdentityCredential'], issuer: 'did:web:helix.example', credentialSubject: { id: agentDid, name: 'agent', responsibleParty: OWNER_DID } };
-}
-
 function hop(id: string, invoker: string, parent: string, issuer = 'did:key:z6MkParent', target = RESOURCE): StoredCredential {
   return {
     id,
@@ -72,30 +68,34 @@ describe('CredentialStore', () => {
     vi.stubGlobal('fetch', vi.fn());
   });
 
-  it('holds identity, attestations and hops apart, routes by type, and round-trips through JSON', () => {
+  it('names its agent, holds attestations and links apart, routes by type, and round-trips through JSON', () => {
     const store = new CredentialStore();
-    expect(store.identity).toBeNull();
     expect(store.agentDid).toBeUndefined();
-    store.add(identity()).add(attestation('a1', 'read:orders')).add(hop('urn:zcap:root', AGENT_DID, RESOURCE));
+    store.add(attestation('a1', 'read:orders')).add(hop('urn:zcap:root', AGENT_DID, RESOURCE));
+    // With no agent named, the store's agent is the subject of its attestations.
     expect(store.agentDid).toBe(AGENT_DID);
     expect(store.attestations).toHaveLength(1);
     expect(store.hops).toHaveLength(1);
-    expect(() => store.add({ id: 'x', type: ['VerifiableCredential', 'HelixAgentCredential'], issuer: 'did:x', credentialSubject: {} })).toThrow('not an identity');
-    expect(() => store.add({ id: 'x', type: 'VerifiableCredential' as unknown as string[], issuer: 'did:x', credentialSubject: {} })).toThrow('not an identity');
-    expect(() => store.setIdentity(attestation('a', 'x'))).toThrow('not an AgentIdentityCredential');
-    expect(() => store.addAttestation(identity())).toThrow('not a CapabilityAttestationCredential');
-    expect(() => store.addHop(identity())).toThrow('not a DelegationCredential');
+    // There is no identity credential to hold any more.
+    const identity = { id: 'urn:uuid:identity', type: ['VerifiableCredential', 'AgentIdentityCredential'], issuer: 'did:web:helix.example', credentialSubject: { id: AGENT_DID } };
+    expect(() => store.add(identity)).toThrow('neither a capability attestation nor a delegation link');
+    expect(() => store.add({ id: 'x', type: 'VerifiableCredential' as unknown as string[], issuer: 'did:x', credentialSubject: {} })).toThrow('neither');
+    expect(() => store.addAttestation(identity)).toThrow('not a CapabilityAttestationCredential');
+    expect(() => store.addHop(identity)).toThrow('not a DelegationCredential');
     const copy = CredentialStore.fromJSON(JSON.stringify(store.toJSON()));
     expect(copy.toJSON()).toEqual(store.toJSON());
+    expect(copy.toJSON().agentDid).toBe(AGENT_DID);
     expect(CredentialStore.fromJSON(store.toJSON()).hops).toHaveLength(1);
-    const onboarded = CredentialStore.fromOnboarding({ identity: identity(), attestations: [attestation('a1', 'read:orders')] });
-    expect(onboarded.attestedCapabilities()).toEqual(['read:orders']);
-    expect(CredentialStore.fromOnboarding({ identity: identity() }).attestations).toEqual([]);
-    expect(new CredentialStore({ identity: { ...identity(), credentialSubject: { name: 'no id' } } }).agentDid).toBeUndefined();
+    // What onboarding answers: the agent's DID and its base visas.
+    const onboarded = CredentialStore.fromOnboarding({ agentDid: AGENT_DID, attestations: [attestation('a1', 'read:orders')] });
+    expect([onboarded.agentDid, onboarded.attestedCapabilities()]).toEqual([AGENT_DID, ['read:orders']]);
+    expect(CredentialStore.fromOnboarding({ agentDid: AGENT_DID }).attestations).toEqual([]);
+    expect(new CredentialStore({ attestations: [{ ...attestation('a', 'x'), credentialSubject: { capability: 'x' } }] }).agentDid).toBeUndefined();
+    expect(new CredentialStore({ agentDid: 'did:key:z6MkOther', attestations: [attestation('a', 'x')] }).agentDid).toBe('did:key:z6MkOther');
   });
 
   it('replaces a credential with the same id, removes attestations by capability and hops by id', () => {
-    const store = new CredentialStore({ identity: identity() });
+    const store = new CredentialStore({ agentDid: AGENT_DID });
     store.addAttestation(attestation('a1', 'read:orders')).addAttestation(attestation('a2', 'read:orders')).addAttestation(attestation('a3', 'write:orders'));
     store.addAttestation({ ...attestation('a3', 'write:orders'), issuer: 'did:web:helix.example' });
     expect(store.attestations).toHaveLength(3);
@@ -114,31 +114,30 @@ describe('CredentialStore', () => {
   });
 
   describe('presentChain', () => {
-    it('returns the identity and the hops root to leaf that delegate to the agent', () => {
-      const store = new CredentialStore({ identity: identity() });
+    it('returns the links root to leaf that delegate to the agent', () => {
+      const store = new CredentialStore({ agentDid: AGENT_DID });
       store.addHop(hop('urn:zcap:root', 'did:key:z6MkParent', RESOURCE, 'did:key:z6MkUser'));
       store.addHop(hop('urn:zcap:leaf', AGENT_DID, 'urn:zcap:root'));
       const chain = store.presentChain();
-      expect(chain.identity.id).toBe('urn:uuid:identity');
-      expect(chain.hops.map((h) => h.id)).toEqual(['urn:zcap:root', 'urn:zcap:leaf']);
+      expect(chain).toEqual({ hops: [expect.objectContaining({ id: 'urn:zcap:root' }), expect.objectContaining({ id: 'urn:zcap:leaf' })] });
       expect(store.presentChain({ invocationTarget: RESOURCE }).hops).toHaveLength(2);
       expect(store.presentChain({ invocationTarget: 'did:web:other' }).hops).toEqual([]);
     });
 
     it('picks the latest chain for the agent, reads a controller as the delegate, and refuses what does not link up', () => {
-      const store = new CredentialStore({ identity: identity() });
+      const store = new CredentialStore({ agentDid: AGENT_DID });
       store.addHop(hop('urn:zcap:r1', AGENT_DID, RESOURCE));
       store.addHop({ ...hop('urn:zcap:r2', AGENT_DID, 'did:web:other', 'did:key:z6MkOther', 'did:web:other'), credentialSubject: { id: 'urn:zcap:r2', controller: AGENT_DID, parentCapability: 'did:web:other', invocationTarget: 'did:web:other', allowedAction: [] } });
       expect(store.presentChain().hops.map((h) => h.id)).toEqual(['urn:zcap:r2']);
       expect(store.presentChain({ invocationTarget: RESOURCE }).hops.map((h) => h.id)).toEqual(['urn:zcap:r1']);
       store.addHop(hop('urn:zcap:orphan', AGENT_DID, 'urn:zcap:missing'));
       expect(() => store.presentChain()).toThrow('names a parent capability the store does not hold');
-      const loop = new CredentialStore({ identity: identity() });
+      const loop = new CredentialStore({ agentDid: AGENT_DID });
       loop.addHop(hop('urn:zcap:a', 'did:key:z6MkB', 'urn:zcap:b'));
       loop.addHop(hop('urn:zcap:b', AGENT_DID, 'urn:zcap:a'));
       expect(() => loop.presentChain()).toThrow('does not terminate at a root');
-      expect(() => new CredentialStore().presentChain()).toThrow('no identity credential stored');
-      const noDelegate = new CredentialStore({ identity: identity() });
+      expect(() => new CredentialStore().presentChain()).toThrow('the store names no agent');
+      const noDelegate = new CredentialStore({ agentDid: AGENT_DID });
       noDelegate.addHop({ ...hop('urn:zcap:x', AGENT_DID, RESOURCE), credentialSubject: { id: 'urn:zcap:x', parentCapability: RESOURCE, invocationTarget: RESOURCE, allowedAction: [] } });
       expect(noDelegate.presentChain().hops).toEqual([]);
     });
@@ -146,7 +145,7 @@ describe('CredentialStore', () => {
 
   describe('signAttestations (the owner path)', () => {
     it('signs one attestation per capability with the owner Signer, stores them, sends nothing, and never sees a key', async () => {
-      const store = new CredentialStore({ identity: identity() });
+      const store = new CredentialStore({ agentDid: AGENT_DID });
       const owner = signer(OWNER_KEY, OWNER_DID);
       const signed = await store.signAttestations(['read:orders', 'read:catalog'], owner, {
         validUntil: '2026-12-31T00:00:00Z',
@@ -177,9 +176,16 @@ describe('CredentialStore', () => {
       expect(signed!.id).toMatch(/^urn:uuid:/);
       expect(signed!.proof.verificationMethod).toBe(`${OWNER_DID}#key-1`);
       expect(Date.parse(signed!.validFrom)).toBeGreaterThan(0);
-      await expect(store.signAttestations(['read:orders'], owner, { validUntil: 'x', statusEntries: [entry(1)] })).rejects.toThrow('subjectDid is required');
+      await expect(new CredentialStore().signAttestations(['read:orders'], owner, { validUntil: 'x', statusEntries: [entry(1)] })).rejects.toThrow('subjectDid is required');
       await expect(store.signAttestations(['a', 'b'], owner, { subjectDid: AGENT_DID, validUntil: 'x', statusEntries: [entry(1)] })).rejects.toThrow('one status entry per capability');
       await expect(store.signAttestations(['read orders'], owner, { subjectDid: AGENT_DID, validUntil: 'x', statusEntries: [entry(1)] })).rejects.toThrow('capability must be');
+      // The agent's delegation depth limit goes into each base visa when given, and must be 0 to 5.
+      const [limited] = await store.signAttestations(['read:orders'], owner, { subjectDid: AGENT_DID, validUntil: '2026-12-31T00:00:00Z', statusEntries: [entry(1)], maxDelegationDepth: 2 });
+      expect(limited!.credentialSubject).toEqual({ id: AGENT_DID, capability: 'read:orders', maxDelegationDepth: 2 });
+      expect(proofHolds(limited!, derivePublicKey(OWNER_KEY))).toBe(true);
+      for (const maxDelegationDepth of [-1, 6, 1.5]) {
+        await expect(store.signAttestations(['read:orders'], owner, { subjectDid: AGENT_DID, validUntil: 'x', statusEntries: [entry(1)], maxDelegationDepth })).rejects.toThrow('maxDelegationDepth must be');
+      }
       const short: CredentialSigner = { did: OWNER_DID, kid: 'key-1', sign: async () => new Uint8Array(3) };
       await expect(store.signAttestations(['read:orders'], short, { subjectDid: AGENT_DID, validUntil: 'x', statusEntries: [entry(1)] })).rejects.toThrow('64-byte');
       await expect(signAttestationDocument({ issuer: 'did:web:other' }, owner, 'now')).rejects.toThrow('is not the issuer');
@@ -212,6 +218,7 @@ describe('cross-implementation: the helix-core credential fixture', () => {
       created: ownerSigned.input.proofCreated,
     });
     expect(signed).toEqual(ownerSigned.credential);
-    expect(store.presentChain.bind(store)).toThrow('no identity credential stored');
+    // The store now knows its agent from that attestation, and holds no link for it.
+    expect(store.presentChain()).toEqual({ hops: [] });
   });
 });
