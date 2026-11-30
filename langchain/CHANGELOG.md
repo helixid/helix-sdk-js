@@ -1,5 +1,13 @@
 # @helixid/langchain
 
+## 1.0.1
+
+### Patch Changes
+
+- Updated dependencies [e9070d4]
+- Updated dependencies [04ab673]
+  - @helixid/sdk-js@2.0.0
+
 ## 1.0.0
 
 ### Major Changes
