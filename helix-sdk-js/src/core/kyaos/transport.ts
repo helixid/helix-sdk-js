@@ -71,7 +71,10 @@ export interface HelixTransportOptions {
   signer?: Signer | undefined;
   /** The service's DID, when known already; default read from the service's `/.well-known/mcp`. */
   serviceDid?: string | undefined;
-  /** The app's own name for the user the agent acts for; omitted, the one user of a single-user agent. */
+  /**
+   * The app's own label for the user the agent acts for: the grant is filed and found under it. Calls the service
+   * accepts without consent need none; once it asks for user consent, a call without one fails (`for_user_required`).
+   */
   user?: string | undefined;
   /** Where grants are kept; default one store per Signer. */
   grants?: ConsentGrants | undefined;

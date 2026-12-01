@@ -222,7 +222,8 @@ export function readResponseProof(meta: unknown): DetachedProof | undefined {
   return undefined;
 }
 
-function asDidResolver(source: DidResolver | IDidResolver): DidResolver {
+/** A resolver function over either resolver shape. */
+export function asDidResolver(source: DidResolver | IDidResolver): DidResolver {
   if (typeof source === 'function') return source;
   return async (did: string): Promise<JwsDidDocument | null> =>
     (await source.resolve(did)).didDocument as unknown as JwsDidDocument | null;

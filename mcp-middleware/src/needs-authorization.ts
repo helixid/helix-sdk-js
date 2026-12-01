@@ -69,7 +69,24 @@ export interface NeedsAuthorizationChallenge {
   /** The scopes being requested. */
   scopes: string[];
   display?: NeedsAuthorizationDisplay;
+  /**
+   * Consent that starts at the service: the Helix the service asks consent at,
+   * and the start reference the agent names when it asks Helix about the
+   * request made for this challenge. Covered by the proof, like every member.
+   */
+  helixConsent?: HelixConsentRef;
 }
+
+/** The `helixConsent` member of a challenge. */
+export interface HelixConsentRef {
+  /** The Helix API base URL the service's consent requests go to. */
+  helixUrl: string;
+  /** The challenge's start reference. */
+  ref: string;
+}
+
+/** What an `authorizationUrl` function may answer: the link alone, or the link and the challenge's `helixConsent`. */
+export type AuthorizationTarget = string | { url: string; helixConsent?: HelixConsentRef | undefined };
 
 /**
  * The guard's refusal when authority is missing: carries the challenge. The
@@ -165,11 +182,11 @@ export interface ChallengeInput extends ChallengeContext {
 export interface NeedsAuthorizationOptions {
   /**
    * The consent page: a URL, or a function of the challenge's binding and the
-   * challenge input (who the caller is), which may answer asynchronously: story
-   * L3-H's `createHelixConsent` creates a consent request at Helix per challenge.
+   * challenge input (who the caller is), which may answer asynchronously:
+   * `createServiceLoginConsent` answers the service's own consent page per challenge.
    * Always covered by the proof.
    */
-  authorizationUrl: string | ((context: ChallengeContext, input: ChallengeInput) => string | Promise<string>);
+  authorizationUrl: string | ((context: ChallengeContext, input: ChallengeInput) => AuthorizationTarget | Promise<AuthorizationTarget>);
   /**
    * Default: the store `KYAOS_NONCE_STORE` leads to (deferredResumeTokenStoreFromEnv: Redis on `KYAOS_REDIS_URL`
    * when the replay store is Redis, memory otherwise). An explicit store wins.
@@ -247,11 +264,12 @@ export function createNeedsAuthorization(options: NeedsAuthorizationOptions): Ne
   const ttlSeconds = options.ttlSeconds ?? DEFAULT_RESUME_TTL_SECONDS;
   if (!(ttlSeconds > 0) || !Number.isFinite(ttlSeconds)) throw new RangeError('createNeedsAuthorization: ttlSeconds must be a positive number');
   const authorizer = options.authorizer ?? refusingAuthorizer;
-  const urlOf = async (context: ChallengeContext, input: ChallengeInput): Promise<string> => {
-    const url = typeof options.authorizationUrl === 'function' ? await options.authorizationUrl(context, input) : options.authorizationUrl;
+  const targetOf = async (context: ChallengeContext, input: ChallengeInput): Promise<{ url: string; helixConsent?: HelixConsentRef | undefined }> => {
+    const target = typeof options.authorizationUrl === 'function' ? await options.authorizationUrl(context, input) : options.authorizationUrl;
+    const { url, helixConsent } = typeof target === 'string' ? { url: target, helixConsent: undefined } : target;
     const parsed = new URL(url);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') throw new Error(`createNeedsAuthorization: authorizationUrl must be http(s), got ${url}`);
-    return parsed.toString();
+    return { url: parsed.toString(), helixConsent };
   };
 
   const audit = async (input: ChallengeInput, requiredScope: string): Promise<void> => {
@@ -282,7 +300,7 @@ export function createNeedsAuthorization(options: NeedsAuthorizationOptions): Ne
     const context: ChallengeContext = { agentDid: input.agentDid, tool: input.tool, scopes: [...input.scopes] };
     if (context.scopes.length === 0) throw new Error('createNeedsAuthorization: a challenge needs at least one scope');
     const missing = input.missing !== undefined && input.missing.length > 0 ? input.missing : context.scopes;
-    const authorizationUrl = await urlOf(context, input);
+    const { url: authorizationUrl, helixConsent } = await targetOf(context, input);
     const expiresAtMs = now() + ttlSeconds * 1000;
     const resumeToken = await store.issue(context, expiresAtMs);
     const display = input.display ?? options.display;
@@ -294,6 +312,7 @@ export function createNeedsAuthorization(options: NeedsAuthorizationOptions): Ne
       expiresAt: Math.floor(expiresAtMs / 1000),
       scopes: context.scopes,
       ...(display !== undefined ? { display } : {}),
+      ...(helixConsent !== undefined ? { helixConsent: { helixUrl: helixConsent.helixUrl, ref: helixConsent.ref } } : {}),
     };
     await audit(input, missing[0] as string);
     return new NeedsAuthorizationError(body);

@@ -37,6 +37,7 @@ import { FORWARD_TOOL, type DownstreamOptions } from './downstream.js';
 import { describeForwarders, forwardersFromEnv } from './delegation-env.js';
 import { LEVEL_VARIABLES, describeLevelSettings, readLevelSettings } from './levels.js';
 import { consentFromSettings, describeConsent, readConsentSettings, requireConsentFor, type ConsentSettings } from './consent-env.js';
+import { createConsentLogin, type ConsentLogin } from './consent-login.js';
 import { describeWellKnown, wellKnownFromEnv, type WellKnownFromEnv } from './well-known-env.js';
 
 /**
@@ -135,14 +136,16 @@ import { describeWellKnown, wellKnownFromEnv, type WellKnownFromEnv } from './we
  *                         demo-authorizer.ts); outside it every retry is refused until a verifier
  *                         (stories F-2, L3-H) is wired in. Optional:
  *   KYAOS_RESUME_TTL_SECONDS  resume-token lifetime (default 600)
- *   KYAOS_HELIX_CONSENT_URL KYA-OS (story L3-H): Helix's API base. The challenge's consent page becomes
- *                         Helix's, where the user's own did:key signs the root hop; a retry's credential is
- *                         verified in full by the local verifier. Needs SERVICE_DID and SERVICE_SIGNING_KEY
- *                         (the consent request is signed by this service). Optional:
+ *   KYAOS_HELIX_CONSENT_URL KYA-OS (story L3-H): Helix's API base. The challenge's consent page is this
+ *                         server's own /consent: it logs the user in, then sends them to Helix's page with a
+ *                         pass it signed, where the user's own did:key signs the root hop; a retry's credential
+ *                         is verified in full by the local verifier. Needs SERVICE_DID and SERVICE_SIGNING_KEY
+ *                         (the consent request and the pass are signed by this service), and:
+ *     KYAOS_CONSENT_USERS                 the users /consent logs in, name:password,... (demo accounts)
+ *   Optional:
  *     KYAOS_CONSENT_WINDOW_SECONDS        the longest the user may allow (default 86400); the user chooses
  *                                         this or less on the page, and the grant is never renewed
- *     KYAOS_CONSENT_USER                  the service user for callers without an OAuth subject (one-user demo)
- *     KYAOS_CONSENT_SERVICE_NAME          the consent page's branding
+ *     KYAOS_CONSENT_SERVICE_NAME          the pages' branding
  *   AUDIT_LOG_FILE        append every audit event as one JSON line to this file, next to (or instead
  *                         of) the HelixID audit sink; for local runs and the e2e suite
  *   WELL_KNOWN_MCP        KYA-OS discovery (story L1-D): GET /.well-known/mcp is served whenever SERVICE_DID
@@ -485,6 +488,7 @@ if (downstreamUrl) {
 
 const authorizationUrl = env['KYAOS_AUTHORIZATION_URL'];
 let consentSettings: ConsentSettings | undefined;
+let consentLogin: ConsentLogin | undefined;
 try {
   consentSettings = readConsentSettings(env);
 } catch (error) {
@@ -494,7 +498,15 @@ if (consentSettings && authorizationUrl) fail('set KYAOS_AUTHORIZATION_URL or KY
 if (consentSettings) {
   if (!serviceDid) fail('KYAOS_HELIX_CONSENT_URL needs SERVICE_DID (the consent request is for this service)');
   const ttlSeconds = numberFromEnv('KYAOS_RESUME_TTL_SECONDS', false);
-  const consent = consentFromSettings(consentSettings, serviceDid, new kyaos.EnvSigner({ did: serviceDid, envVar: 'SERVICE_SIGNING_KEY' }), () => auth.verifier as LocalVerifier | undefined);
+  // The challenge sends the user to this server's own /consent first: it logs them in, then hands them to Helix.
+  const consent = consentFromSettings(
+    consentSettings,
+    serviceDid,
+    new kyaos.EnvSigner({ did: serviceDid, envVar: 'SERVICE_SIGNING_KEY' }),
+    () => auth.verifier as LocalVerifier | undefined,
+    `${env['KYAOS_PUBLIC_ORIGIN'] || new URL(resource).origin}/consent`,
+  );
+  consentLogin = createConsentLogin({ users: consentSettings.users, start: consent.start, ...(consentSettings.serviceName === undefined ? {} : { serviceName: consentSettings.serviceName }) });
   auth.needsAuthorization = createNeedsAuthorization({
     authorizationUrl: consent.authorizationUrl,
     authorizer: consent.authorizer,
@@ -707,6 +719,7 @@ const wellKnown = discovery.wellKnown;
 const server = createOrderServer({
   resource,
   ...(identity ? { identity } : {}),
+  ...(consentLogin ? { consentLogin } : {}),
   ...(issuers.length > 0 ? { authorizationServers: issuers.map((i) => i.issuer) } : {}),
   auth,
   ...(audit ? { audit } : {}),
