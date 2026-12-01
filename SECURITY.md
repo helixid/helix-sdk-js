@@ -1,6 +1,6 @@
 # Security Policy
 
-This repository is the JavaScript/TypeScript SDK workspace — the SDK itself, the CLI, the LangChain and MCP middleware, and the browser consent widget. This is the code that runs inside other people's agents and services, holding wallets and building presentations, so we treat security reports against it seriously.
+This repository is the JavaScript/TypeScript SDK workspace — the SDK itself, the CLI, and the LangChain and MCP middleware. This is the code that runs inside other people's agents and services, holding wallets and building presentations, so we treat security reports against it seriously.
 
 This document covers how to report vulnerabilities, what is in scope, what you can expect from us, and our commitments to good-faith researchers.
 
@@ -89,7 +89,6 @@ Vulnerabilities in any code within this repository, with particular priority for
 - **Wallet and key handling** — encrypted wallet storage, passphrase handling, key serialization, private key leakage through logs or errors
 - **Presentation building and verification** — VP construction, local verification paths, replay protection
 - **Framework middleware** — credential extraction, injection vectors, and policy-enforcement bypass in the LangChain, MCP, and CrewAI adapters
-- **The consent widget** — scope rendering that misrepresents what is being approved, DOM injection, `postMessage` origin validation
 - **CLI** — command injection, unsafe file writes, secrets written to disk or shell history
 - **Supply-chain concerns** — tampered npm artifacts, typosquat risk on `@helixid/*`, release signing integrity
 

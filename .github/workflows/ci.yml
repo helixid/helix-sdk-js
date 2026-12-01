@@ -24,7 +24,7 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      # This repo is the source of @helixid/sdk-js/did-hedera/widget, so
+      # This repo is the source of @helixid/sdk-js/did-hedera and the rest, so
       # unlike helix-server/helix-console it does not consume any private
       # cross-repo git dependency and needs no HELIXID_CROSS_REPO_TOKEN or
       # git credential rewrite step.

@@ -21,8 +21,8 @@ jobs:
           fetch-depth: 0
 
       # Unlike helix-core/helix-server, this repo is the source of
-      # @helixid/sdk-js, cli, did-hedera, langchain, mcp-middleware,
-      # mcp-server and widget -- it consumes no private cross-repo git
+      # @helixid/sdk-js, cli, did-hedera, langchain, mcp-middleware and
+      # mcp-server -- it consumes no private cross-repo git
       # dependency, so no HELIXID_CROSS_REPO_TOKEN / git credential rewrite
       # step is needed here (see ci.yml).
 

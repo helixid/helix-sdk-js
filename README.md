@@ -28,7 +28,6 @@ guides, and reference. This README covers only what is specific to this reposito
 | [`mcp-server`](mcp-server) — `@helixid/mcp-server` | Standalone MCP server exposing the same platform-operator workflows as `cli`, as tools for an MCP client/agent instead of shell commands. |
 | [`mcp-middleware`](mcp-middleware) — `@helixid/mcp-middleware` | Library for *other* MCP servers/clients — the one-line gate (`helixMcpGate`) that verifies each call's request proof in-process, enforces per-tool scopes and sends audit by itself. Not a server itself; see that package's README for how it differs from `mcp-server`. |
 | [`langchain`](langchain) — `@helixid/langchain` | LangChain/LangGraph integration — a request proof on each tool call, per-tool scope checking. |
-| [`widget`](widget) — `@helixid/widget` | Browser-embeddable consent widget — SP-side scope resolution and a headless consent-selection controller for issuing `DelegationGrantCredential`s. |
 | [`did-hedera`](did-hedera) — `@helixid/did-hedera` | Optional `did:hedera` method support (HCS anchoring, mirror-node resolution). A real-money-spending dependency; install only where Hedera support is actually needed. |
 
 Each package has its own README with install/usage details, an
@@ -58,7 +57,7 @@ package's own `build`/`test`/`typecheck`) and output caching.
 |---|---|
 | [helixid](https://github.com/helixid/helixid) | HelixID API — the issuer and verifier service |
 | [helix-core](https://github.com/helixid/helix-core) | `@helixid/core` — crypto, schemas, resolver, verification primitives |
-| **helix-sdk-js** — you are here | JS/TS SDK, CLI, LangChain + MCP middleware, consent widget |
+| **helix-sdk-js** — you are here | JS/TS SDK, CLI, LangChain + MCP middleware |
 | [helix-sdk-py](https://github.com/helixid/helix-sdk-py) | `helixid-sdk-py` — the Python SDK |
 | [helix-console](https://github.com/helixid/helix-console) | Operator Console SPA |
 | [helix-wiki](https://github.com/helixid/helix-wiki) | Source for [docs.helixid.dev](https://docs.helixid.dev) |
