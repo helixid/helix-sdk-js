@@ -494,6 +494,8 @@ export interface ChallengeConsentOptions {
   serviceDid: string;
   /** The challenge's `helixConsent` (its Helix already checked with {@link verifyServiceHelix}). */
   helixConsent: { helixUrl: string; ref: string };
+  /** The agent's own label for the person: Helix files an approved grant under it, to give it back after a restart. */
+  forUser?: string | undefined;
   fetch?: ConsentFetch | undefined;
   now?: number | undefined;
 }
@@ -506,7 +508,8 @@ export interface ChallengeConsentOptions {
  */
 export async function findChallengeConsent(options: ChallengeConsentOptions): Promise<ConsentResult | undefined> {
   const audience = `${trimSlash(options.helixConsent.helixUrl)}/v1/consent/challenges`;
-  const request = await signedRequest({ serviceDid: options.serviceDid, challengeRef: options.helixConsent.ref }, options.signer, CONSENT_LOOKUP_TYP, audience, options.now ?? Date.now());
+  const body = { serviceDid: options.serviceDid, challengeRef: options.helixConsent.ref, ...(options.forUser === undefined ? {} : { forUser: options.forUser }) };
+  const request = await signedRequest(body, options.signer, CONSENT_LOOKUP_TYP, audience, options.now ?? Date.now());
   const response = await post(options.fetch ?? defaultFetch, audience, request);
   if (response.status === 404) return undefined;
   if (!response.ok) throw refusal(ConsentReasons.LOOKUP_REFUSED, 'Helix refused the consent lookup', response.status, response.body);
@@ -541,6 +544,42 @@ export async function awaitChallengeConsent(options: AwaitChallengeConsentOption
     if (Date.now() >= deadline) throw new ConsentFlowError(ConsentReasons.TIMEOUT, 'the user did not decide in time', 408);
     await sleep(interval);
   }
+}
+
+export interface FiledConsentGrantsOptions {
+  /** The service's Helix (from its checked challenge). */
+  helixUrl: string;
+  /** The agent's Signer: only grants given to it come back. */
+  signer: Signer;
+  serviceDid: string;
+  /** The agent's own label for the person, as it filed the grants. */
+  forUser: string;
+  fetch?: ConsentFetch | undefined;
+  now?: number | undefined;
+}
+
+/**
+ * Agent side: the live grants at `serviceDid` this agent filed at Helix under
+ * its label for a person (`POST /v1/consent/grants` with `{serviceDid,
+ * forUser}`), newest first, each checked like a new one. How an agent gets a
+ * person's grant back after a restart, with nothing kept on disk.
+ */
+export async function findFiledConsentGrants(options: FiledConsentGrantsOptions): Promise<ConsentHop[]> {
+  const now = options.now ?? Date.now();
+  const audience = `${trimSlash(options.helixUrl)}/v1/consent/grants`;
+  const request = await signedRequest({ serviceDid: options.serviceDid, forUser: options.forUser }, options.signer, CONSENT_LOOKUP_TYP, audience, now);
+  const response = await post(options.fetch ?? defaultFetch, audience, request);
+  if (!response.ok) throw refusal(ConsentReasons.LOOKUP_REFUSED, 'Helix refused the grant lookup', response.status, response.body);
+  const found = (response.body as { grants?: unknown } | undefined)?.grants;
+  const grants: ConsentHop[] = [];
+  for (const candidate of Array.isArray(found) ? found : []) {
+    try {
+      grants.push(await verifyConsentHop(candidate, { agentDid: options.signer.did, serviceDid: options.serviceDid, now }));
+    } catch {
+      // Not a grant this agent can carry here: left out.
+    }
+  }
+  return grants;
 }
 
 export interface ListConsentGrantsOptions {
@@ -621,31 +660,13 @@ export interface ConsentGrantKey {
 }
 
 /**
- * Where an agent keeps the grants it was given, per user and service, and the
- * link a user has not answered yet. {@link ConsentGrants} keeps them in memory;
- * {@link FileConsentGrantStore} in a JSON file, so they outlive a restart. Any
- * method may answer through a promise.
+ * The grants an agent holds, in memory, per user and service: a cache.
+ * Nothing is written anywhere. After a restart {@link callWithConsent} reads
+ * the person's live grants back from Helix, where it filed them under its own
+ * label for that person when it picked them up. A grant past its `validUntil`
+ * is forgotten.
  */
-export interface ConsentGrantStore {
-  /** The grant held for this user at this service, while it is still valid. */
-  get(key: ConsentGrantKey): ConsentHop | undefined | Promise<ConsentHop | undefined>;
-  /** Keeps `grant`; a link the user was still deciding on is closed. */
-  put(key: ConsentGrantKey, grant: ConsentHop): void | Promise<void>;
-  /** Forgets the grant (the service refused it, or the user withdrew). */
-  drop(key: ConsentGrantKey): void | Promise<void>;
-  /** The link the user was given and has not answered yet, until the service stops waiting for it. */
-  pending(key: ConsentGrantKey): ConsentPrompt | undefined | Promise<ConsentPrompt | undefined>;
-  /** Remembers the link the user was given, or (undefined) forgets it. */
-  setPending(key: ConsentGrantKey, prompt: ConsentPrompt | undefined): void | Promise<void>;
-}
-
-/**
- * The grants an agent holds, in memory, per user and service. Nothing is
- * written anywhere: after a restart {@link callWithConsent} reads a grant
- * back from Helix the first time a service asks for one. A grant past its
- * `validUntil` is forgotten.
- */
-export class ConsentGrants implements ConsentGrantStore {
+export class ConsentGrants {
   readonly #grants = new Map<string, ConsentHop>();
   readonly #pending = new Map<string, ConsentPrompt>();
   readonly #clock: () => number;
@@ -694,74 +715,6 @@ export class ConsentGrants implements ConsentGrantStore {
   }
 }
 
-/**
- * A {@link ConsentGrantStore} in one JSON file, so an agent's grants outlive a
- * restart. Keep the file private: a grant is useless without the agent's key,
- * but it says who allowed what. An example; a database works the same way.
- */
-export class FileConsentGrantStore implements ConsentGrantStore {
-  readonly #path: string;
-  readonly #clock: () => number;
-
-  constructor(path: string, options: { clock?: (() => number) | undefined } = {}) {
-    this.#path = path;
-    this.#clock = options.clock ?? Date.now;
-  }
-
-  static #key(key: ConsentGrantKey): string {
-    return JSON.stringify([key.serviceDid, key.user ?? '']);
-  }
-
-  async #read(): Promise<{ grants: Record<string, ConsentHop>; pending: Record<string, ConsentPrompt> }> {
-    const { readFile } = await import('node:fs/promises');
-    try {
-      const data = JSON.parse(await readFile(this.#path, 'utf8')) as { grants?: Record<string, ConsentHop>; pending?: Record<string, ConsentPrompt> };
-      return { grants: data.grants ?? {}, pending: data.pending ?? {} };
-    } catch {
-      return { grants: {}, pending: {} };
-    }
-  }
-
-  async #write(data: { grants: Record<string, ConsentHop>; pending: Record<string, ConsentPrompt> }): Promise<void> {
-    const { writeFile } = await import('node:fs/promises');
-    await writeFile(this.#path, JSON.stringify(data), { encoding: 'utf8', mode: 0o600 });
-  }
-
-  async get(key: ConsentGrantKey): Promise<ConsentHop | undefined> {
-    const data = await this.#read();
-    const grant = data.grants[FileConsentGrantStore.#key(key)];
-    if (grant === undefined || Date.parse(grant.validUntil) > this.#clock()) return grant;
-    delete data.grants[FileConsentGrantStore.#key(key)];
-    await this.#write(data);
-    return undefined;
-  }
-
-  async put(key: ConsentGrantKey, grant: ConsentHop): Promise<void> {
-    const data = await this.#read();
-    data.grants[FileConsentGrantStore.#key(key)] = grant;
-    delete data.pending[FileConsentGrantStore.#key(key)];
-    await this.#write(data);
-  }
-
-  async drop(key: ConsentGrantKey): Promise<void> {
-    const data = await this.#read();
-    delete data.grants[FileConsentGrantStore.#key(key)];
-    await this.#write(data);
-  }
-
-  async pending(key: ConsentGrantKey): Promise<ConsentPrompt | undefined> {
-    const prompt = (await this.#read()).pending[FileConsentGrantStore.#key(key)];
-    return prompt !== undefined && prompt.expiresAt * 1000 > this.#clock() ? prompt : undefined;
-  }
-
-  async setPending(key: ConsentGrantKey, prompt: ConsentPrompt | undefined): Promise<void> {
-    const data = await this.#read();
-    if (prompt === undefined) delete data.pending[FileConsentGrantStore.#key(key)];
-    else data.pending[FileConsentGrantStore.#key(key)] = prompt;
-    await this.#write(data);
-  }
-}
-
 export interface CallWithConsentOptions {
   /** The agent's Signer. */
   signer: Signer;
@@ -775,12 +728,15 @@ export interface CallWithConsentOptions {
   send: (request: ProofRequest) => Promise<unknown>;
   /** Resolves the service's DID document, to check its signature on a consent challenge. */
   resolveDid: DidResolver | IDidResolver;
-  /** Where the grants are kept: memory by default (one store per Signer), or any {@link ConsentGrantStore}. */
-  grants?: ConsentGrantStore | undefined;
+  /** The in-memory cache of grants; one per agent process. Default: a cache kept for this Signer. */
+  grants?: ConsentGrants | undefined;
   /**
-   * The agent's own id for the person it acts for. Each grant is kept under
-   * (this person, this service) and sent on later calls until it ends; omitted,
-   * the one user of a single-user agent.
+   * The agent's own label for the person it acts for. Each grant is kept under
+   * (this person, this service), sent on later calls until it ends, and filed
+   * at Helix under this label (a salted hash) when picked up, so it comes back
+   * after a restart. A grant filed under another label, or under none, is never
+   * used for this person. Omitted: the one user of a single-user agent, whose
+   * grants are cached only.
    */
   forUser?: string | undefined;
   /** Same as `forUser` (its earlier name). */
@@ -807,7 +763,7 @@ export type CallWithConsentResult =
 
 const defaultGrants = new WeakMap<Signer, ConsentGrants>();
 
-function grantsOf(options: CallWithConsentOptions): ConsentGrantStore {
+function grantsOf(options: CallWithConsentOptions): ConsentGrants {
   if (options.grants !== undefined) return options.grants;
   let grants = defaultGrants.get(options.signer);
   if (grants === undefined) {
@@ -866,7 +822,7 @@ export async function callWithConsent(call: ToolCallParams, options: CallWithCon
   /** Where the user's answer to `prompt` is read: the request made for the challenge, or (a Helix page link) that request. */
   const answerTo = async (prompt: ConsentPrompt): Promise<ConsentResult | undefined> =>
     prompt.helixConsent !== undefined
-      ? findChallengeConsent({ signer: options.signer, serviceDid: options.serviceDid, helixConsent: prompt.helixConsent, fetch: options.fetch, now: now() })
+      ? findChallengeConsent({ signer: options.signer, serviceDid: options.serviceDid, helixConsent: prompt.helixConsent, forUser: user, fetch: options.fetch, now: now() })
       : fetchConsentResult(prompt.authorizationUrl, options.fetch ?? defaultFetch);
 
   let held = await grants.get(key);
@@ -911,6 +867,13 @@ export async function callWithConsent(call: ToolCallParams, options: CallWithCon
     message: challenge.message,
     ...(challenge.helixConsent !== undefined ? { helixConsent: challenge.helixConsent } : {}),
   };
+  if (prompt.helixConsent !== undefined && user !== undefined) {
+    // Nothing cached for this person here (a restart, say): the grants this agent filed at the service's Helix
+    // under its label for the person. One that covers the request is used, with no prompt; no other label's.
+    const filed = await findFiledConsentGrants({ helixUrl: prompt.helixConsent.helixUrl, signer: options.signer, serviceDid: options.serviceDid, forUser: user, fetch: options.fetch, now: now() }).catch(() => []);
+    const covering = filed.find((grant) => prompt.scopes.every((scope) => grant.credentialSubject.allowedAction.includes(scope)));
+    if (covering !== undefined) return sendWith(covering);
+  }
   if (prompt.helixConsent === undefined) {
     // A Helix consent page link: a grant the user already gave that covers this request needs no asking.
     const [existing] = await findConsentGrants({ ...verifyOptions, signer: options.signer, authorizationUrl: prompt.authorizationUrl, fetch: options.fetch, now: now() }).catch(() => []);
@@ -924,7 +887,7 @@ export async function callWithConsent(call: ToolCallParams, options: CallWithCon
   try {
     approved =
       prompt.helixConsent !== undefined
-        ? await awaitChallengeConsent({ signer: options.signer, serviceDid: options.serviceDid, helixConsent: prompt.helixConsent, fetch: options.fetch, intervalMs: options.intervalMs, timeoutMs: options.timeoutMs, sleep: options.sleep })
+        ? await awaitChallengeConsent({ signer: options.signer, serviceDid: options.serviceDid, helixConsent: prompt.helixConsent, forUser: user, fetch: options.fetch, intervalMs: options.intervalMs, timeoutMs: options.timeoutMs, sleep: options.sleep })
         : await awaitConsentHop(prompt.authorizationUrl, { ...verifyOptions, fetch: options.fetch, intervalMs: options.intervalMs, timeoutMs: options.timeoutMs, sleep: options.sleep });
   } catch (error) {
     // Declined, expired or timed out: the link is spent either way for this call.

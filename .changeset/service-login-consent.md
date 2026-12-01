@@ -17,7 +17,9 @@ The agent side needs no new code: `callWithConsent` reads the challenge's `helix
 and the start reference), accepts that Helix only when the service's DID document names it (a `HelixIdService`
 entry) or the DID is hosted there (`verifyServiceHelix`, reason `helix_url_mismatch`), and waits through Helix's
 `POST /v1/consent/challenges` (`findChallengeConsent`, `awaitChallengeConsent`), so a decline shows at once. It
-keeps each grant under the agent's own id for the person (`forUser`, the new name of `user`) and the service, in
-memory or in any `ConsentGrantStore` (`FileConsentGrantStore` keeps them across restarts). The service side sends
+keeps each grant under the agent's own label for the person (`forUser`, the new name of `user`) and the service, in
+memory as a cache, and files it at Helix under that label (a hash salted with the agent's DID) when it picks it up:
+after a restart, with nothing cached, it reads the person's live grants back from Helix (`findFiledConsentGrants`)
+and uses one that covers the request, with no prompt. A grant filed under another label, or none, is never used. The service side sends
 the challenge's start reference with the consent request and asks Helix to reuse a live grant: after a restart
 the user is sent straight back, with no second Allow.
