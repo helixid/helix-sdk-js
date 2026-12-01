@@ -20,6 +20,7 @@ import {
 import { z } from 'zod';
 import { TOOL_SCOPES, createOrderStore, registerOrderTools, type OrderStore, type ToolWrapper } from './orders.js';
 import { FORWARD_TOOL_SCOPES, registerForwardTool, type DownstreamOptions } from './downstream.js';
+import type { ConsentLogin } from './consent-login.js';
 
 export interface OrderServerOptions {
   /** This server's MCP endpoint URL, e.g. `http://localhost:3700/mcp`. MCP is served at its path. */
@@ -60,6 +61,8 @@ export interface OrderServerOptions {
   onServerError?: (error: unknown) => void;
   /** KYA-OS story C-A: serve this server's own did.json and card.json from its origin. */
   identity?: ServeIdentityOptions;
+  /** This service's consent page and its login (`/consent`), where consent starts; off when not given. */
+  consentLogin?: ConsentLogin;
   /**
    * KYA-OS story L3-D: the downstream order service `forward_lookup_order`
    * calls on the agent's behalf, forwarding its delegation. Off when not given.
@@ -182,6 +185,15 @@ export function createOrderServer(options: OrderServerOptions): Server {
       return;
     }
     if (req.method === 'GET' && identity?.handle(path, res)) return;
+    if (options.consentLogin !== undefined && (path === '/consent' || path === '/consent/login')) {
+      options.consentLogin
+        .handle(req, res)
+        .then((handled) => {
+          if (!handled) sendJson(res, 404, { error: 'not_found' });
+        })
+        .catch((error: unknown) => serverError(res, error));
+      return;
+    }
     gate(req, res, () => {
       if (path === gate.mcpPath) handleMcp(req, res).catch((error: unknown) => serverError(res, error));
       else sendJson(res, 404, { error: 'not_found' });

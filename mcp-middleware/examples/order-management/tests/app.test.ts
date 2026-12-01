@@ -103,6 +103,29 @@ describe('order-management sample server', () => {
     expect((await fetch(`${base}/.well-known/did.json`, { method: 'POST' })).status).toBe(404);
   });
 
+  it('hands /consent and /consent/login to the consent login page, and 404s what it does not answer', async () => {
+    const seen: string[] = [];
+    const login = await listen({
+      consentLogin: {
+        handle: async (req, res) => {
+          seen.push(`${req.method} ${req.url}`);
+          if (req.method !== 'GET') return false;
+          res.writeHead(200, { 'content-type': 'text/html' }).end('login');
+          return true;
+        },
+      },
+    });
+    try {
+      expect(await (await fetch(`${login.base}/consent?start=a`)).text()).toBe('login');
+      expect((await fetch(`${login.base}/consent/login`, { method: 'POST' })).status).toBe(404);
+      expect(seen).toEqual(['GET /consent?start=a', 'POST /consent/login']);
+      // Without a login page, /consent is just another path behind the gate.
+      expect((await fetch(`${base}/consent`)).status).toBe(404);
+    } finally {
+      await new Promise<void>((resolve) => login.server.close(() => resolve()));
+    }
+  });
+
   it('serves RFC 9728 metadata at the well-known path for /mcp', async () => {
     const res = await fetch(`${base}/.well-known/oauth-protected-resource/mcp`);
     expect(res.status).toBe(200);

@@ -165,8 +165,8 @@ export interface ChallengeInput extends ChallengeContext {
 export interface NeedsAuthorizationOptions {
   /**
    * The consent page: a URL, or a function of the challenge's binding and the
-   * challenge input (who the caller is), which may answer asynchronously: story
-   * L3-H's `createHelixConsent` creates a consent request at Helix per challenge.
+   * challenge input (who the caller is), which may answer asynchronously:
+   * `createServiceLoginConsent` answers the service's own consent page per challenge.
    * Always covered by the proof.
    */
   authorizationUrl: string | ((context: ChallengeContext, input: ChallengeInput) => string | Promise<string>);

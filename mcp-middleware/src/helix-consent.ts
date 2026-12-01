@@ -2,111 +2,20 @@
 // Licensed under the Apache License, Version 2.0
 
 /**
- * The service's half of user consent in the middleware: the consent page a
- * `needs_authorization` challenge points at is Helix's, and the grant (the
- * first link of the agent's chain) is signed there by the user's own
- * did:key, for as long as the user chooses.
+ * The retry half of user consent in the middleware: the credential a retry
+ * carries (the signed root hop the user's own did:key signed on Helix's
+ * consent page, or a chain under it) is verified in full by this service's
+ * local verifier (signatures from the DIDs, status lists live, the card,
+ * attenuation), must delegate to the agent the resume token was issued to,
+ * and grants what the verifier derives. Completing consent alone never
+ * authorises a call.
  *
- * - {@link createHelixConsent}`.authorizationUrl` is the challenge's
- *   `authorizationUrl` function: per challenge it builds the unsigned grant
- *   (`invoker` the agent, `invocationTarget` and `parentCapability` this
- *   service, `allowedAction` the tool's scopes, `validUntil` the longest the
- *   user may allow), submits it to Helix in a request this service signs,
- *   and answers the consent page URL, which the challenge proof then covers.
- * - {@link consentRetryAuthorizer} is the L3-E retry authorizer: the
- *   credential a retry carries (the signed root hop, or a chain) is verified
- *   in full by this service's local verifier (story F-2: signatures from the
- *   DIDs, status lists live, the card, attenuation), must delegate to the
- *   agent the resume token was issued to, and grants what the verifier
- *   derives. Completing consent alone never authorises a call.
- * - `withdraw(consentId)`: the user withdrew in this service's settings;
- *   Helix revokes that grant under the user's key (`consentId` is its id).
- *
- * The service never holds a key able to sign as a user.
+ * Asking for consent starts at the service: see `createServiceLoginConsent`
+ * (the service logs its user in, then sends them to Helix's page with a pass).
  */
 
-import { kyaos } from '@helixid/sdk-js';
-import type { ChallengeContext, ChallengeInput, RetryAuthorization, RetryAuthorizer, RetryAuthorizerInput } from './needs-authorization.js';
+import type { RetryAuthorization, RetryAuthorizer, RetryAuthorizerInput } from './needs-authorization.js';
 import type { LocalVerifier } from './verify-locally.js';
-
-export interface HelixConsentOptions {
-  /** Helix's API base URL, where the consent page lives. */
-  helixUrl: string;
-  /** This service's DID: the grant's target and the consent request's signer. */
-  serviceDid: string;
-  /** This service's Signer (the one that signs its response proofs). */
-  signer: kyaos.Signer;
-  /**
-   * The longest the user may allow. The user chooses this or less on the
-   * consent page, and the one grant Helix signs is valid exactly that long;
-   * it is never renewed.
-   */
-  windowSeconds: number;
-  /**
-   * This service's id for the user the agent acts for. Default: the caller's
-   * OAuth subject. The service must know its user: an id taken from the agent's
-   * word would let an agent ask consent under someone else's key.
-   */
-  serviceUserOf?: ((input: ChallengeInput) => string | undefined | Promise<string | undefined>) | undefined;
-  display?: { serviceName?: string; agentName?: string; logoUrl?: string } | undefined;
-  returnUrl?: string | undefined;
-  fetch?: kyaos.consent.ConsentFetch | undefined;
-  /** Milliseconds since the epoch; default `Date.now`. */
-  now?: (() => number) | undefined;
-}
-
-export interface HelixConsent {
-  /** The challenge's `authorizationUrl`: creates a consent request at Helix for this challenge. */
-  authorizationUrl(context: ChallengeContext, input: ChallengeInput): Promise<string>;
-  /** Withdraws a user's consent (Helix revokes the hops under the user's key). */
-  withdraw(consentId: string): Promise<kyaos.consent.WithdrawnConsent>;
-}
-
-/** Thrown by `authorizationUrl` when the service cannot say which of its users the agent acts for. */
-export class ConsentUserUnknownError extends Error {
-  constructor() {
-    super('createHelixConsent: no service user for this call (serviceUserOf returned nothing); consent needs to know whose it is');
-    this.name = 'ConsentUserUnknownError';
-  }
-}
-
-export function createHelixConsent(options: HelixConsentOptions): HelixConsent {
-  if (!(options.windowSeconds > 0) || !Number.isFinite(options.windowSeconds)) throw new RangeError('createHelixConsent: windowSeconds must be a positive number');
-  if (options.signer.did !== options.serviceDid) throw new Error('createHelixConsent: the signer must be the service DID');
-  const now = options.now ?? Date.now;
-  const userOf = options.serviceUserOf ?? ((input: ChallengeInput): string | undefined => input.oauthSubject);
-  return {
-    async authorizationUrl(context, input): Promise<string> {
-      const serviceUserId = await userOf(input);
-      if (serviceUserId === undefined || serviceUserId === '') throw new ConsentUserUnknownError();
-      const created = await kyaos.consent.createConsentRequest({
-        helixUrl: options.helixUrl,
-        signer: options.signer,
-        serviceUserId,
-        grant: kyaos.consent.unsignedRootGrant({
-          agentDid: context.agentDid,
-          serviceDid: options.serviceDid,
-          scopes: context.scopes,
-          validUntil: new Date(now() + options.windowSeconds * 1000),
-        }),
-        ...(options.display === undefined ? {} : { display: options.display }),
-        ...(options.returnUrl === undefined ? {} : { returnUrl: options.returnUrl }),
-        ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
-        now: now(),
-      });
-      return created.authorizationUrl;
-    },
-    withdraw(consentId): Promise<kyaos.consent.WithdrawnConsent> {
-      return kyaos.consent.withdrawConsent({
-        helixUrl: options.helixUrl,
-        signer: options.signer,
-        consentId,
-        ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
-        now: now(),
-      });
-    },
-  };
-}
 
 /**
  * The L3-E retry authorizer over the local verifier: the retry's credential

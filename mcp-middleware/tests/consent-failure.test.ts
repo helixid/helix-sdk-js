@@ -6,7 +6,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { kyaos, generateKeyPair } from '@helixid/sdk-js';
 import { helixidMCPMiddleware } from '../src/middleware.js';
-import { createHelixConsent } from '../src/helix-consent.js';
 import { createNeedsAuthorization } from '../src/needs-authorization.js';
 import { MemoryResumeTokenStore } from '../src/resume-token-store.js';
 import { consentFailureOf } from '../src/needs-authorization-guard.js';
@@ -22,11 +21,21 @@ const CALL = { name: 'refund_order', input: { orderId: 'ORD-1' }, headers: { aut
 /** A guard whose consent requests go to `fetch`; the caller is an OAuth subject holding orders:read only. */
 function guardWith(fetch: kyaos.consent.ConsentFetch) {
   const events: ToolAuditEvent[] = [];
-  const consent = createHelixConsent({ helixUrl: HELIX, serviceDid: SERVICE, signer, windowSeconds: 60, fetch });
+  // An authorizationUrl that asks Helix at challenge time: whatever it throws must map to a refusal or an outage.
+  const authorizationUrl = async (context: { agentDid: string; scopes: string[] }): Promise<string> =>
+    (
+      await kyaos.consent.createConsentRequest({
+        helixUrl: HELIX,
+        signer,
+        serviceUserId: 'user-1',
+        grant: kyaos.consent.unsignedRootGrant({ agentDid: context.agentDid, serviceDid: SERVICE, scopes: context.scopes, validUntil: new Date(Date.now() + 60_000) }),
+        fetch,
+      })
+    ).authorizationUrl;
   const guard = helixidMCPMiddleware({
     validateOAuthToken: async () => ({ sub: 'user-1', scopes: ['orders:read'] }),
     toolScopes: { refund_order: ['orders:admin'] },
-    needsAuthorization: createNeedsAuthorization({ authorizationUrl: consent.authorizationUrl, store: new MemoryResumeTokenStore() }),
+    needsAuthorization: createNeedsAuthorization({ authorizationUrl, store: new MemoryResumeTokenStore() }),
     auditSink: (event) => {
       events.push(event);
     },
