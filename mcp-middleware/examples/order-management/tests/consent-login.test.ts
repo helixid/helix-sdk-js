@@ -15,7 +15,7 @@ afterEach(async () => {
 });
 
 /** The login page on a real port; anything it does not answer is a 404 here. */
-async function serve(start: (startId: string, username: string) => Promise<string>): Promise<string> {
+async function serve(start: (startId: string, username: string) => Promise<string | undefined>): Promise<string> {
   const login = createConsentLogin({ users: new Map([['ada', 'pw-a']]), start, serviceName: 'Orders <&>' });
   server = createServer((req, res) => {
     void login.handle(req, res).then((handled) => {
@@ -73,12 +73,17 @@ describe('createConsentLogin', () => {
   it('says the link expired when the start is spent, and answers nothing else', async () => {
     const base = await serve(async (startId) => {
       if (startId === 'odd') throw 'not an Error';
+      if (startId === 'reused') return undefined;
       throw new Error('This consent link is no longer valid: go back to the agent and try again');
     });
     const spent = await post(base, { start: 'used', username: 'ada', password: 'pw-a' });
     expect(spent.status).toBe(410);
     expect(await spent.text()).toContain('no longer valid');
     expect(await (await post(base, { start: 'odd', username: 'ada', password: 'pw-a' })).text()).toContain('not an Error');
+    // The user's live grant already answered the request: no redirect, just "go back to the agent".
+    const reused = await post(base, { start: 'reused', username: 'ada', password: 'pw-a' });
+    expect(reused.status).toBe(200);
+    expect(await reused.text()).toContain('data-testid="sp-consent-reused"');
     expect((await fetch(`${base}/other`)).status).toBe(404);
     expect((await fetch(`${base}/consent/login`)).status).toBe(404);
     expect((await post(base, {})).status).toBe(401);

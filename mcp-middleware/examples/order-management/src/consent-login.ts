@@ -19,8 +19,12 @@ export const CONSENT_SESSION_COOKIE = 'order_session';
 export interface ConsentLoginOptions {
   /** Username → password: the demo users this service logs in. */
   users: ReadonlyMap<string, string>;
-  /** After the login: the Helix consent page URL (with the pass) for that user; throws for a spent or unknown start. */
-  start(startId: string, username: string): Promise<string>;
+  /**
+   * After the login: the Helix consent page URL (with the pass) for that user,
+   * or undefined when the user's live grant already answered the request;
+   * throws for a spent or unknown start.
+   */
+  start(startId: string, username: string): Promise<string | undefined>;
   /** The page's heading. */
   serviceName?: string | undefined;
 }
@@ -75,11 +79,16 @@ export function createConsentLogin(options: ConsentLoginOptions): ConsentLogin {
         `<button type="submit" data-testid="sp-login-submit">Sign in</button></form>`,
     );
   const toHelix = async (res: ServerResponse, startId: string, username: string, headers: Record<string, string> = {}): Promise<void> => {
-    let url: string;
+    let url: string | undefined;
     try {
       url = await options.start(startId, username);
     } catch (error) {
       page(res, 410, 'Consent link expired', `<p data-testid="sp-consent-expired">${escapeHtml(error instanceof Error ? error.message : String(error))}</p>`, headers);
+      return;
+    }
+    if (url === undefined) {
+      // The user already allowed this agent: nothing to ask, the agent picks the grant up by itself.
+      page(res, 200, 'Already allowed', '<p data-testid="sp-consent-reused">You already allowed this. You can go back to the agent.</p>', headers);
       return;
     }
     res.writeHead(303, { location: url, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', ...headers }).end();

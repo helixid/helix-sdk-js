@@ -25,7 +25,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { kyaos } from '@helixid/sdk-js';
-import type { ChallengeContext } from './needs-authorization.js';
+import type { ChallengeContext, HelixConsentRef } from './needs-authorization.js';
 
 /** What a challenge asked for, kept until the user starts consent at the service. */
 export interface ConsentStart {
@@ -84,15 +84,26 @@ export interface ServiceLoginConsentOptions {
 }
 
 export interface StartedConsent {
-  /** Helix's consent page with the pass: redirect the logged-in user here. */
-  url: string;
+  /**
+   * Where to send the logged-in user: Helix's consent page with the pass; or,
+   * when the user's live grant already answered the request, the return URL.
+   * Undefined when it was reused and no return URL is set: tell the user they
+   * can go back to the agent.
+   */
+  url: string | undefined;
   /** The consent request at Helix. */
   requestId: string;
+  /** True when the user had already given this agent a live grant covering the request: no Helix page, no second Allow. */
+  reused: boolean;
 }
 
 export interface ServiceLoginConsent {
-  /** The challenge's `authorizationUrl`: keeps the challenge under a start id and answers this service's page. */
-  authorizationUrl(context: ChallengeContext): Promise<string>;
+  /**
+   * The challenge's `authorizationUrl`: keeps the challenge under a start id and
+   * answers this service's page, with the challenge's `helixConsent` (this
+   * service's Helix and the start id, which the agent asks Helix about).
+   */
+  authorizationUrl(context: ChallengeContext): Promise<{ url: string; helixConsent: HelixConsentRef }>;
   /**
    * After this service logged its user in: creates the consent request at
    * Helix for `serviceUserId`, signs the pass, and answers where to redirect.
@@ -124,12 +135,12 @@ export function createServiceLoginConsent(options: ServiceLoginConsentOptions): 
   const fetchOption = options.fetch === undefined ? {} : { fetch: options.fetch };
 
   return {
-    async authorizationUrl(context): Promise<string> {
+    async authorizationUrl(context): Promise<{ url: string; helixConsent: HelixConsentRef }> {
       const id = randomBytes(18).toString('base64url');
       await store.put(id, { agentDid: context.agentDid, tool: context.tool, scopes: [...context.scopes], expiresAt: now() + ttlSeconds * 1000 });
       const url = new URL(login);
       url.searchParams.set('start', id);
-      return url.toString();
+      return { url: url.toString(), helixConsent: { helixUrl: options.helixUrl.replace(/\/+$/, ''), ref: id } };
     },
 
     async start(startId, serviceUserId, startOptions = {}): Promise<StartedConsent> {
@@ -149,11 +160,15 @@ export function createServiceLoginConsent(options: ServiceLoginConsentOptions): 
         }),
         ...(options.display === undefined ? {} : { display: options.display }),
         ...(returnUrl === undefined ? {} : { returnUrl }),
+        // The agent finds this request by the start id; and a live grant this user already gave the agent answers it at once.
+        challengeRef: startId,
+        reuseLiveGrant: true,
         ...fetchOption,
         now: now(),
       });
+      if (created.status === 'approved') return { url: returnUrl, requestId: created.id, reused: true };
       const pass = await kyaos.consent.signConsentPass({ helixUrl: options.helixUrl, signer: options.signer, requestId: created.id, serviceUserId, now: now() });
-      return { url: kyaos.consent.consentPageUrl(options.helixUrl, created.id, pass), requestId: created.id };
+      return { url: kyaos.consent.consentPageUrl(options.helixUrl, created.id, pass), requestId: created.id, reused: false };
     },
 
     withdraw(consentId): Promise<kyaos.consent.WithdrawnConsent> {

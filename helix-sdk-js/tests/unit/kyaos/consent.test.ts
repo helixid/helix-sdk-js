@@ -337,7 +337,7 @@ describe('callWithConsent: the whole loop in one call', () => {
     ((request.params as { _meta?: Record<string, unknown> })._meta?.[DELEGATION_CHAIN_META_KEY] as Array<{ id: string }> | undefined);
 
   /** The service's signed needs_authorization answer to `request`, as the gate sends it. */
-  async function challenge(request: ProofRequest, overrides: { by?: EnvSigner; expiresAt?: number; authorizationUrl?: string } = {}): Promise<Record<string, unknown>> {
+  async function challenge(request: ProofRequest, overrides: { by?: EnvSigner; expiresAt?: number; authorizationUrl?: string; helixConsent?: unknown } = {}): Promise<Record<string, unknown>> {
     const body = {
       error: NEEDS_AUTHORIZATION,
       message: 'place_order needs the user to allow orders:read',
@@ -345,6 +345,7 @@ describe('callWithConsent: the whole loop in one call', () => {
       resumeToken: 'resume-token-0000000000000000000000000000',
       expiresAt: overrides.expiresAt ?? Math.floor(Date.now() / 1000) + 600,
       scopes: ['orders:read'],
+      ...(overrides.helixConsent === undefined ? {} : { helixConsent: overrides.helixConsent }),
     };
     const result = { isError: true, content: [{ type: 'text', text: JSON.stringify(body) }], structuredContent: body };
     const meta: ProofMeta = {
@@ -535,3 +536,204 @@ describe('callWithConsent: the whole loop in one call', () => {
     expect(open).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('consent that starts at the service: the agent side', () => {
+  const CALL = { name: 'place_order', arguments: { item: 'tea' } };
+  const START = 'https://shop.example/consent?start=start-0123456789abcdef';
+  const REF = 'start-0123456789abcdef';
+  const CONSENT = { helixUrl: HELIX, ref: REF };
+  const chainOf = (request: ProofRequest): Array<{ id: string }> | undefined =>
+    ((request.params as { _meta?: Record<string, unknown> })._meta?.[DELEGATION_CHAIN_META_KEY] as Array<{ id: string }> | undefined);
+  // The service's DID document names its Helix, as Helix writes it on every service's document.
+  const namedDocument = { ...serviceDocument, service: [{ id: '#helix', type: consent.HELIX_ID_SERVICE_TYPE, serviceEndpoint: `${HELIX}/` }] };
+  const resolveNamed = async (did: string) => (did === SERVICE ? namedDocument : null);
+
+  async function signedChallenge(request: ProofRequest, helixConsent: unknown = CONSENT): Promise<Record<string, unknown>> {
+    const body = { error: NEEDS_AUTHORIZATION, message: 'log in at the shop', authorizationUrl: START, resumeToken: 'resume-token-0000000000000000000000000000', expiresAt: Math.floor(Date.now() / 1000) + 600, scopes: ['orders:read'], helixConsent };
+    const result = { isError: true, content: [{ type: 'text', text: JSON.stringify(body) }], structuredContent: body };
+    const meta: ProofMeta = {
+      did: SERVICE, kid: `${SERVICE}#key-1`, ts: Math.floor(Date.now() / 1000), nonce: 'b6VZmm9hXn-otOETBkvlvQ', audience: SERVICE, sessionId: 'none',
+      requestHash: hashRequest(request as never), responseHash: hashResponse(result, RESPONSE_PROOF_ENVELOPE_PROFILE), outcome: 'needs_authorization', clientDid: AGENT, prf: RESPONSE_PROOF_ENVELOPE_PROFILE,
+    };
+    return { ...result, _meta: { [RESPONSE_PROOF_META_KEY]: { jws: await signJws(proofPayload(meta), serviceSigner), meta } } };
+  }
+
+  function shop(accepted: Set<string>, helixConsent: unknown = CONSENT) {
+    const sent: ProofRequest[] = [];
+    const send = async (request: ProofRequest): Promise<unknown> => {
+      sent.push(request);
+      const chain = chainOf(request);
+      if (chain === undefined) return signedChallenge(request, helixConsent);
+      if (!chain.every((link) => accepted.has(link.id))) throw Object.assign(new Error('refused'), { status: 403 });
+      return { content: [{ type: 'text', text: 'ordered' }] };
+    };
+    return { send, sent };
+  }
+
+  const base = { signer: agentSigner, serviceDid: SERVICE, resolveDid: resolveNamed, intervalMs: 1, sleep: async () => undefined };
+
+  it("checks the challenge's Helix against the service's DID document, never the agent's own", async () => {
+    await expect(consent.verifyServiceHelix(SERVICE, HELIX, resolveNamed)).resolves.toBeUndefined();
+    // A did:web hosted on that Helix: its host is the Helix's (with its port).
+    await expect(consent.verifyServiceHelix('did:web:127.0.0.1%3A3580:services:s1', 'http://127.0.0.1:3580/', async () => null)).resolves.toBeUndefined();
+    await expect(consent.verifyServiceHelix(SERVICE, 'https://shop.example', async () => null)).resolves.toBeUndefined();
+    for (const [url, resolver] of [
+      ['https://evil.example', resolveNamed],
+      ['https://helix.example', resolveDid],
+      ['not a url', resolveNamed],
+      ['https://helix.example', async () => { throw new Error('down'); }],
+    ] as const) {
+      await expect(consent.verifyServiceHelix(SERVICE, url, resolver as never)).rejects.toMatchObject({ reason: 'helix_url_mismatch' });
+    }
+    await expect(consent.verifyServiceHelix('did:key:z6Mk', HELIX, async () => ({ service: [{ type: 'HelixIdService', serviceEndpoint: 42 }] }) as never)).rejects.toMatchObject({ reason: 'helix_url_mismatch' });
+  });
+
+  it('asks Helix about the request made for its challenge: not yet, pending, approved, or a refusal', async () => {
+    const grant = await hop();
+    let answer: Answer = { status: 404, body: {} };
+    const { fetch, calls } = helix({ [`POST ${HELIX}/v1/consent/challenges`]: () => answer });
+    const options = { signer: agentSigner, serviceDid: SERVICE, helixConsent: { helixUrl: `${HELIX}/`, ref: REF }, fetch };
+    expect(await consent.findChallengeConsent(options)).toBeUndefined();
+    expect(claimsOf(calls[0]!.request!)).toMatchObject({ iss: AGENT, aud: `${HELIX}/v1/consent/challenges`, serviceDid: SERVICE, challengeRef: REF });
+    answer = { status: 200, body: { id: 'r', status: 'approved', expiresAt: 1, consentId: grant.id, hop: grant } };
+    expect(await consent.findChallengeConsent(options)).toMatchObject({ status: 'approved', consentId: grant.id });
+    answer = { status: 400, body: { error: { code: 'CONSENT_REQUEST_INVALID', message: 'no' } } };
+    await expect(consent.findChallengeConsent(options)).rejects.toMatchObject({ reason: 'consent_lookup_refused' });
+  });
+
+  it('waits for the decision: approved after login, a decline at once, an expiry, or a timeout', async () => {
+    const grant = await hop();
+    const answers: Answer[] = [{ status: 404, body: {} }, { status: 200, body: { id: 'r', status: 'pending', expiresAt: 1 } }, { status: 200, body: { id: 'r', status: 'approved', expiresAt: 1, consentId: grant.id, hop: grant } }];
+    const { fetch } = helix({ [`POST ${HELIX}/v1/consent/challenges`]: () => answers.shift() ?? { status: 500, body: {} } });
+    const options = { signer: agentSigner, serviceDid: SERVICE, helixConsent: CONSENT, fetch, intervalMs: 1, sleep: async () => undefined };
+    expect(await consent.awaitChallengeConsent(options)).toMatchObject({ consentId: grant.id, helixUrl: HELIX, hop: { id: grant.id } });
+    for (const status of ['denied', 'expired']) {
+      const { fetch: refused } = helix({ [`POST ${HELIX}/v1/consent/challenges`]: () => ({ status: 200, body: { id: 'r', status, expiresAt: 1 } }) });
+      await expect(consent.awaitChallengeConsent({ ...options, fetch: refused })).rejects.toMatchObject({ reason: 'consent_not_approved' });
+    }
+    const { fetch: never } = helix({ [`POST ${HELIX}/v1/consent/challenges`]: () => ({ status: 404, body: {} }) });
+    await expect(consent.awaitChallengeConsent({ ...options, fetch: never, timeoutMs: 0 })).rejects.toMatchObject({ reason: 'consent_timeout' });
+  });
+
+  it('runs the loop for a challenge that starts at the service: the link, the wait through Helix, the retry, and the grant kept per person', async () => {
+    const grant = await hop();
+    const service = shop(new Set([grant.id]));
+    let approved = false;
+    const { fetch, calls } = helix({
+      [`POST ${HELIX}/v1/consent/challenges`]: () => (approved ? { status: 200, body: { id: 'r', status: 'approved', expiresAt: 1, consentId: grant.id, hop: grant } } : { status: 404, body: {} }),
+    });
+    const grants = new consent.ConsentGrants();
+    const prompts: consent.ConsentPrompt[] = [];
+    const first = await consent.callWithConsent(CALL, { ...base, send: service.send, fetch, grants, forUser: 'ada', onAuthorizationRequired: (prompt) => { prompts.push(prompt); approved = true; } });
+    expect(first).toMatchObject({ status: 'ok', grant: { id: grant.id } });
+    expect(prompts).toEqual([expect.objectContaining({ authorizationUrl: START, helixConsent: CONSENT })]);
+    // No grant lookup by user: the agent does not know the service's id for its user.
+    expect(calls.every((call) => call.url.endsWith('/v1/consent/challenges'))).toBe(true);
+    expect(grants.get({ serviceDid: SERVICE, user: 'ada' })?.id).toBe(grant.id);
+    // The same person's next call carries it; another person is asked.
+    await consent.callWithConsent(CALL, { ...base, send: service.send, fetch, grants, forUser: 'ada' });
+    expect(chainOf(service.sent.at(-1)!)?.[0]?.id).toBe(grant.id);
+    approved = false;
+    const other = await consent.callWithConsent(CALL, { ...base, send: service.send, fetch, grants, forUser: 'grace', waitForUser: false });
+    expect(other).toMatchObject({ status: 'authorization_required', helixConsent: CONSENT });
+  });
+
+  it('without waiting: returns the link, then picks the grant up on a later call once the user allowed it (or forgets a declined link)', async () => {
+    const grant = await hop();
+    const service = shop(new Set([grant.id]));
+    let answer: Answer = { status: 404, body: {} };
+    const { fetch } = helix({ [`POST ${HELIX}/v1/consent/challenges`]: () => answer });
+    const grants = new consent.ConsentGrants();
+    const options = { ...base, send: service.send, fetch, grants, forUser: 'ada', waitForUser: false };
+    expect(await consent.callWithConsent(CALL, options)).toMatchObject({ status: 'authorization_required', authorizationUrl: START });
+    // Not started at the service yet: the same link, the service is not asked again.
+    const sentBefore = service.sent.length;
+    expect(await consent.callWithConsent(CALL, options)).toMatchObject({ status: 'authorization_required' });
+    expect(service.sent.length).toBe(sentBefore);
+    answer = { status: 200, body: { id: 'r', status: 'approved', expiresAt: 1, consentId: grant.id, hop: grant } };
+    expect(await consent.callWithConsent(CALL, options)).toMatchObject({ status: 'ok', grant: { id: grant.id } });
+
+    const declinedGrants = new consent.ConsentGrants();
+    answer = { status: 404, body: {} };
+    await consent.callWithConsent(CALL, { ...options, grants: declinedGrants });
+    answer = { status: 200, body: { id: 'r', status: 'denied', expiresAt: 1 } };
+    expect(await consent.callWithConsent(CALL, { ...options, grants: declinedGrants })).toMatchObject({ status: 'authorization_required' });
+    // The declined link was forgotten and the service asked again.
+    expect(declinedGrants.pending({ serviceDid: SERVICE, user: 'ada' })).toBeDefined();
+  });
+
+  it("refuses a challenge whose Helix the service's DID document does not name, before asking any Helix", async () => {
+    const service = shop(new Set(), { helixUrl: 'https://evil.example', ref: REF });
+    const { fetch, calls } = helix({});
+    await expect(consent.callWithConsent(CALL, { ...base, send: service.send, fetch })).rejects.toMatchObject({ reason: 'helix_url_mismatch' });
+    expect(calls).toEqual([]);
+  });
+
+  it("refuses a challenge whose helixConsent is not one", async () => {
+    for (const helixConsent of ['x', { helixUrl: 'ftp://h', ref: REF }, { helixUrl: 'not a url', ref: REF }, { helixUrl: HELIX, ref: 'short' }, { ref: REF }]) {
+      const service = shop(new Set(), helixConsent);
+      await expect(consent.callWithConsent(CALL, { ...base, send: service.send, fetch: helix({}).fetch })).rejects.toMatchObject({ reason: 'challenge_malformed' });
+    }
+  });
+});
+
+describe('FileConsentGrantStore: grants that outlive a restart', () => {
+  it('keeps grants and pending links per person and service in one private file, and forgets ended ones', async () => {
+    const { mkdtemp, readFile, rm, stat, writeFile } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const dir = await mkdtemp(join(tmpdir(), 'grants-'));
+    try {
+      const path = join(dir, 'grants.json');
+      let now = Date.now();
+      const store = new consent.FileConsentGrantStore(path, { clock: () => now });
+      const key = { serviceDid: SERVICE, user: 'ada' };
+      expect(await store.get(key)).toBeUndefined();
+      const grant = await hop({ validUntil: new Date(now + 60_000).toISOString() });
+      const prompt = { authorizationUrl: 'https://shop.example/consent?start=x', scopes: ['orders:read'], expiresAt: Math.floor(now / 1000) + 30, message: 'm' };
+      await store.setPending(key, prompt);
+      expect(await store.pending(key)).toEqual(prompt);
+      await store.put(key, grant);
+      expect(await store.pending(key)).toBeUndefined();
+      // A new store over the same file (a restart) has it.
+      expect((await new consent.FileConsentGrantStore(path).get(key))?.id).toBe(grant.id);
+      expect(await store.get({ serviceDid: SERVICE })).toBeUndefined();
+      expect((await stat(path)).mode & 0o777).toBe(0o600);
+      await store.setPending(key, prompt);
+      await store.setPending(key, undefined);
+      expect(await store.pending(key)).toBeUndefined();
+      now += 120_000;
+      expect(await store.get(key)).toBeUndefined();
+      expect(JSON.parse(await readFile(path, 'utf8')).grants).toEqual({});
+      await store.put(key, grant);
+      await store.drop(key);
+      expect(await new consent.FileConsentGrantStore(path).get(key)).toBeUndefined();
+      // An unreadable file reads as empty.
+      await writeFile(path, 'not json');
+      expect(await store.pending(key)).toBeUndefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('is what callWithConsent keeps grants in when given', async () => {
+    const { mkdtemp, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const dir = await mkdtemp(join(tmpdir(), 'grants-'));
+    try {
+      const grant = await hop();
+      const grants = new consent.FileConsentGrantStore(join(dir, 'g.json'));
+      await grants.put({ serviceDid: SERVICE, user: 'ada' }, grant);
+      const sent: ProofRequest[] = [];
+      const result = await consent.callWithConsent(
+        { name: 'place_order', arguments: {} },
+        { signer: agentSigner, serviceDid: SERVICE, resolveDid, grants, forUser: 'ada', send: async (request) => { sent.push(request); return { content: [] }; } },
+      );
+      expect(result).toMatchObject({ status: 'ok', grant: { id: grant.id } });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+

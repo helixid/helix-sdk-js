@@ -66,6 +66,13 @@ export interface NeedsAuthorizationChallenge {
   expiresAt: number;
   scopes: string[];
   display?: NeedsAuthorizationDisplay;
+  /**
+   * Consent that starts at the service: the Helix the service asks consent at
+   * and the challenge's start reference. Trusted only after the proof verified,
+   * and the Helix only once the service's DID document agrees
+   * (`kyaos.consent.verifyServiceHelix`).
+   */
+  helixConsent?: { helixUrl: string; ref: string };
 }
 
 /** Why a challenge was refused; carried as `NeedsAuthorizationError.reason`, mirrored in helix-sdk-py. */
@@ -181,6 +188,21 @@ export function readChallenge(response: unknown, options: { now?: number | undef
       shown.hint = hint as DisplayHint[];
     }
   }
+  let helixConsent: { helixUrl: string; ref: string } | undefined;
+  const consent = challenge['helixConsent'];
+  if (consent !== undefined) {
+    if (!isRecord(consent)) return refuse(ChallengeReasons.MALFORMED, 'challenge helixConsent must be an object');
+    const { helixUrl, ref } = consent;
+    let parsed: URL | undefined;
+    try {
+      parsed = typeof helixUrl === 'string' ? new URL(helixUrl) : undefined;
+    } catch {
+      parsed = undefined;
+    }
+    if (parsed === undefined || (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')) return refuse(ChallengeReasons.MALFORMED, 'challenge helixConsent.helixUrl must be an http(s) URL');
+    if (typeof ref !== 'string' || ref.length < 16 || ref.length > 200) return refuse(ChallengeReasons.MALFORMED, 'challenge helixConsent.ref must be the start reference');
+    helixConsent = { helixUrl: (helixUrl as string).replace(/\/+$/, ''), ref };
+  }
   const nowSeconds = Math.floor((options.now ?? Date.now()) / 1000);
   if (expiresAt <= nowSeconds) return refuse(ChallengeReasons.EXPIRED, `the challenge expired at ${expiresAt} (now ${nowSeconds})`);
   return {
@@ -191,6 +213,7 @@ export function readChallenge(response: unknown, options: { now?: number | undef
     expiresAt,
     scopes: [...scopes],
     ...(shown !== undefined ? { display: shown } : {}),
+    ...(helixConsent !== undefined ? { helixConsent } : {}),
   };
 }
 

@@ -59,8 +59,9 @@ describe('consentFromSettings', () => {
     const verify = vi.fn(async () => ({ ok: true, agentDid: AGENT, effectiveScopes: ['orders:read'], reasons: [] }) as never);
     const holder: { verifier?: { verify: typeof verify } } = {};
     const consent = consentFromSettings({ helixUrl: 'https://helix.example', windowSeconds: 60, users: new Map(), serviceName: 'Orders' }, SERVICE, signer, () => holder.verifier, 'https://shop.example/consent');
-    const link = await consent.authorizationUrl({ agentDid: AGENT, tool: 'list_orders', scopes: ['orders:read'] });
+    const { url: link, helixConsent } = await consent.authorizationUrl({ agentDid: AGENT, tool: 'list_orders', scopes: ['orders:read'] });
     expect(link).toMatch(/^https:\/\/shop\.example\/consent\?start=/);
+    expect(helixConsent).toEqual({ helixUrl: 'https://helix.example', ref: new URL(link).searchParams.get('start') });
     expect(requests).toEqual([]);
     const url = await consent.start(new URL(link).searchParams.get('start')!, 'ada');
     expect(url).toMatch(/^https:\/\/helix\.example\/consent\/x\?pass=/);
@@ -71,7 +72,7 @@ describe('consentFromSettings', () => {
     holder.verifier = { verify };
     expect(await consent.authorizer(retry)).toEqual({ scopes: ['orders:read'] });
     const plain = consentFromSettings({ helixUrl: 'https://helix.example', windowSeconds: 60, users: new Map() }, SERVICE, signer, () => holder.verifier, 'https://shop.example/consent');
-    await plain.start(new URL(await plain.authorizationUrl({ agentDid: AGENT, tool: 't', scopes: ['a'] })).searchParams.get('start')!, 'grace');
+    await plain.start(new URL((await plain.authorizationUrl({ agentDid: AGENT, tool: 't', scopes: ['a'] })).url).searchParams.get('start')!, 'grace');
     expect(JSON.parse(Buffer.from(requests[1]!.split('.')[1]!, 'base64url').toString())).not.toHaveProperty('display');
     fetchMock.mockRestore();
   });

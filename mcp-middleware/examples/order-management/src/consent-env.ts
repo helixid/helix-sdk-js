@@ -77,7 +77,7 @@ export function consentFromSettings(
   signer: kyaos.Signer,
   verifierOf: () => Pick<LocalVerifier, 'verify'> | undefined,
   loginUrl: string,
-): { authorizationUrl: ServiceLoginConsent['authorizationUrl']; start: (startId: string, username: string) => Promise<string>; authorizer: RetryAuthorizer } {
+): { authorizationUrl: ServiceLoginConsent['authorizationUrl']; start: (startId: string, username: string) => Promise<string | undefined>; authorizer: RetryAuthorizer } {
   const consent = createServiceLoginConsent({
     helixUrl: settings.helixUrl,
     serviceDid,
