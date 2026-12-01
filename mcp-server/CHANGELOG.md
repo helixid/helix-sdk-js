@@ -1,5 +1,14 @@
 # @helixid/mcp-server
 
+## 0.2.5
+
+### Patch Changes
+
+- Updated dependencies [b37924e]
+- Updated dependencies [5b44103]
+  - @helixid/sdk-js@3.0.0
+  - @helixid/cli@0.5.1
+
 ## 0.2.4
 
 ### Patch Changes

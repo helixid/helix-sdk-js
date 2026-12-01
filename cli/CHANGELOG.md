@@ -1,5 +1,13 @@
 # @helixid/cli
 
+## 0.5.1
+
+### Patch Changes
+
+- Updated dependencies [b37924e]
+- Updated dependencies [5b44103]
+  - @helixid/sdk-js@3.0.0
+
 ## 0.5.0
 
 ### Minor Changes
