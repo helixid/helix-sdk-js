@@ -1,5 +1,5 @@
 ---
-'@helixid/sdk-js': minor
+'@helixid/sdk-js': major
 '@helixid/mcp-middleware': major
 ---
 
@@ -23,3 +23,11 @@ after a restart, with nothing cached, it reads the person's live grants back fro
 and uses one that covers the request, with no prompt. A grant filed under another label, or none, is never used. The service side sends
 the challenge's start reference with the consent request and asks Helix to reuse a live grant: after a restart
 the user is sent straight back, with no second Allow.
+
+**Breaking (sdk-js):** the agent's label for the person can no longer be left out once a service asks for user
+consent. `callWithConsent` (and `helixTransport`'s `user`) still needs none for calls the service accepts without
+consent; when the service answers with a consent challenge and no `forUser` (or `user`, kept as the same label) was
+given, it throws `ConsentFlowError` with reason `for_user_required` before verifying, asking Helix or showing
+anything. Before, a call without a label ran as the one user of a single-user agent. The new
+`findChallengeConsent`, `awaitChallengeConsent` and `findFiledConsentGrants` require `forUser` too (a required
+option in the types, and checked at run time).

@@ -78,6 +78,8 @@ export const ConsentReasons = {
   UNREACHABLE: 'consent_unreachable',
   /** The Helix a challenge names is not the one the service's DID document names. */
   HELIX_URL_MISMATCH: 'helix_url_mismatch',
+  /** The service asked for user consent, and the agent gave no label for the person it acts for. */
+  FOR_USER_REQUIRED: 'for_user_required',
 } as const;
 export type ConsentReason = (typeof ConsentReasons)[keyof typeof ConsentReasons];
 
@@ -487,6 +489,16 @@ export async function verifyServiceHelix(serviceDid: string, helixUrl: string, r
 /** The DID document service type naming a service's Helix. */
 export const HELIX_ID_SERVICE_TYPE = 'HelixIdService';
 
+/** What a ConsentFlowError with reason `for_user_required` says. */
+export const FOR_USER_REQUIRED_MESSAGE =
+  'forUser is required when the service asks for user consent: it is the agent\'s own label for the person, used to file and find the grant';
+
+/** The label as given; a ConsentFlowError (`for_user_required`) when there is none. */
+function requireForUser(forUser: unknown): string {
+  if (typeof forUser !== 'string' || forUser === '') throw new ConsentFlowError(ConsentReasons.FOR_USER_REQUIRED, FOR_USER_REQUIRED_MESSAGE, 400);
+  return forUser;
+}
+
 export interface ChallengeConsentOptions {
   /** The agent's Signer: only the agent the request names may read it. */
   signer: Signer;
@@ -494,8 +506,12 @@ export interface ChallengeConsentOptions {
   serviceDid: string;
   /** The challenge's `helixConsent` (its Helix already checked with {@link verifyServiceHelix}). */
   helixConsent: { helixUrl: string; ref: string };
-  /** The agent's own label for the person: Helix files an approved grant under it, to give it back after a restart. */
-  forUser?: string | undefined;
+  /**
+   * The agent's own label for the person (required): Helix files an approved
+   * grant under it, to give it back after a restart. None throws
+   * ConsentFlowError `for_user_required` before anything is sent.
+   */
+  forUser: string;
   fetch?: ConsentFetch | undefined;
   now?: number | undefined;
 }
@@ -507,8 +523,9 @@ export interface ChallengeConsentOptions {
  * none yet: the user has not logged in at the service.
  */
 export async function findChallengeConsent(options: ChallengeConsentOptions): Promise<ConsentResult | undefined> {
+  const forUser = requireForUser(options.forUser);
   const audience = `${trimSlash(options.helixConsent.helixUrl)}/v1/consent/challenges`;
-  const body = { serviceDid: options.serviceDid, challengeRef: options.helixConsent.ref, ...(options.forUser === undefined ? {} : { forUser: options.forUser }) };
+  const body = { serviceDid: options.serviceDid, challengeRef: options.helixConsent.ref, forUser };
   const request = await signedRequest(body, options.signer, CONSENT_LOOKUP_TYP, audience, options.now ?? Date.now());
   const response = await post(options.fetch ?? defaultFetch, audience, request);
   if (response.status === 404) return undefined;
@@ -529,6 +546,7 @@ export interface AwaitChallengeConsentOptions extends Omit<ChallengeConsentOptio
  * reused grant arrives: the service answered the request with it straight away.
  */
 export async function awaitChallengeConsent(options: AwaitChallengeConsentOptions): Promise<ApprovedConsent> {
+  requireForUser(options.forUser);
   const interval = options.intervalMs ?? 1000;
   const sleep = options.sleep ?? ((ms: number): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const deadline = Date.now() + (options.timeoutMs ?? 300_000);
@@ -565,6 +583,7 @@ export interface FiledConsentGrantsOptions {
  * person's grant back after a restart, with nothing kept on disk.
  */
 export async function findFiledConsentGrants(options: FiledConsentGrantsOptions): Promise<ConsentHop[]> {
+  requireForUser(options.forUser);
   const now = options.now ?? Date.now();
   const audience = `${trimSlash(options.helixUrl)}/v1/consent/grants`;
   const request = await signedRequest({ serviceDid: options.serviceDid, forUser: options.forUser }, options.signer, CONSENT_LOOKUP_TYP, audience, now);
@@ -653,7 +672,7 @@ export interface ConsentPrompt {
   helixConsent?: { helixUrl: string; ref: string } | undefined;
 }
 
-/** Which user's grants, at which service. `user` is the agent's own id for the person it acts for; omitted, the one user of a single-user agent. */
+/** Which user's grants, at which service. `user` is the agent's own label for the person it acts for (none only for calls that needed no consent). */
 export interface ConsentGrantKey {
   serviceDid: string;
   user?: string | undefined;
@@ -735,11 +754,12 @@ export interface CallWithConsentOptions {
    * (this person, this service), sent on later calls until it ends, and filed
    * at Helix under this label (a salted hash) when picked up, so it comes back
    * after a restart. A grant filed under another label, or under none, is never
-   * used for this person. Omitted: the one user of a single-user agent, whose
-   * grants are cached only.
+   * used for this person. Calls the service accepts without consent need none;
+   * once it asks for user consent, none throws ConsentFlowError
+   * `for_user_required` before anything else is done.
    */
   forUser?: string | undefined;
-  /** Same as `forUser` (its earlier name). */
+  /** Same as `forUser` (its earlier name); counts as the label. */
   user?: string | undefined;
   /** Called with the link the user must open, once, when the service asks for consent and Helix holds no grant. */
   onAuthorizationRequired?: ((prompt: ConsentPrompt) => void | Promise<void>) | undefined;
@@ -822,7 +842,7 @@ export async function callWithConsent(call: ToolCallParams, options: CallWithCon
   /** Where the user's answer to `prompt` is read: the request made for the challenge, or (a Helix page link) that request. */
   const answerTo = async (prompt: ConsentPrompt): Promise<ConsentResult | undefined> =>
     prompt.helixConsent !== undefined
-      ? findChallengeConsent({ signer: options.signer, serviceDid: options.serviceDid, helixConsent: prompt.helixConsent, forUser: user, fetch: options.fetch, now: now() })
+      ? findChallengeConsent({ signer: options.signer, serviceDid: options.serviceDid, helixConsent: prompt.helixConsent, forUser: requireForUser(user), fetch: options.fetch, now: now() })
       : fetchConsentResult(prompt.authorizationUrl, options.fetch ?? defaultFetch);
 
   let held = await grants.get(key);
@@ -854,6 +874,8 @@ export async function callWithConsent(call: ToolCallParams, options: CallWithCon
     sent = await attempt(undefined);
   }
   if (!isNeedsAuthorization(sent.response)) return done(sent.response, held);
+  // Consent asked for: the person's label files and finds the grant, so there is no going on without one.
+  const forUser = requireForUser(user);
 
   // The service's signature over the challenge, checked before its link is trusted or shown.
   const { challenge } = await handleNeedsAuthorization(sent.response, options.serviceDid, options.resolveDid, { request: sent.request as { method: string; params: Record<string, unknown> }, now: now() });
@@ -867,10 +889,10 @@ export async function callWithConsent(call: ToolCallParams, options: CallWithCon
     message: challenge.message,
     ...(challenge.helixConsent !== undefined ? { helixConsent: challenge.helixConsent } : {}),
   };
-  if (prompt.helixConsent !== undefined && user !== undefined) {
+  if (prompt.helixConsent !== undefined) {
     // Nothing cached for this person here (a restart, say): the grants this agent filed at the service's Helix
     // under its label for the person. One that covers the request is used, with no prompt; no other label's.
-    const filed = await findFiledConsentGrants({ helixUrl: prompt.helixConsent.helixUrl, signer: options.signer, serviceDid: options.serviceDid, forUser: user, fetch: options.fetch, now: now() }).catch(() => []);
+    const filed = await findFiledConsentGrants({ helixUrl: prompt.helixConsent.helixUrl, signer: options.signer, serviceDid: options.serviceDid, forUser, fetch: options.fetch, now: now() }).catch(() => []);
     const covering = filed.find((grant) => prompt.scopes.every((scope) => grant.credentialSubject.allowedAction.includes(scope)));
     if (covering !== undefined) return sendWith(covering);
   }
@@ -887,7 +909,7 @@ export async function callWithConsent(call: ToolCallParams, options: CallWithCon
   try {
     approved =
       prompt.helixConsent !== undefined
-        ? await awaitChallengeConsent({ signer: options.signer, serviceDid: options.serviceDid, helixConsent: prompt.helixConsent, forUser: user, fetch: options.fetch, intervalMs: options.intervalMs, timeoutMs: options.timeoutMs, sleep: options.sleep })
+        ? await awaitChallengeConsent({ signer: options.signer, serviceDid: options.serviceDid, helixConsent: prompt.helixConsent, forUser, fetch: options.fetch, intervalMs: options.intervalMs, timeoutMs: options.timeoutMs, sleep: options.sleep })
         : await awaitConsentHop(prompt.authorizationUrl, { ...verifyOptions, fetch: options.fetch, intervalMs: options.intervalMs, timeoutMs: options.timeoutMs, sleep: options.sleep });
   } catch (error) {
     // Declined, expired or timed out: the link is spent either way for this call.

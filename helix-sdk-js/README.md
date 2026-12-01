@@ -121,15 +121,18 @@ const result = await kyaos.consent.callWithConsent(
     serviceDid: process.env.TARGET_SERVICE!,
     send,
     resolveDid,                                    // resolves the service's DID document
-    user: 'ada',                                   // your own name for the user; leave out for a one-user agent
+    forUser: 'ada',                                // your own label for the user: required once the service asks for consent
     onAuthorizationRequired: ({ authorizationUrl }) => console.log(`Open ${authorizationUrl} to allow this`),
   },
 );
 ```
 
 There is no chain file to create or keep. The grant is held in memory per
-user and service. After a restart the SDK reads it back from Helix the first
-time the service asks. A grant is never renewed: when it ends, or the user
+user and service, and filed at Helix under `forUser` when the agent picks it
+up. After a restart the SDK reads it back from Helix, under that label, the
+first time the service asks. Calls a service accepts without consent need no
+`forUser`; once a service asks for user consent, a call without one throws
+`ConsentFlowError` with reason `for_user_required`. A grant is never renewed: when it ends, or the user
 withdraws it, the user is asked again. Pass `waitForUser: false` to get
 `{ status: 'authorization_required', authorizationUrl }` back at once; the
 next call picks the grant up after the user approved.

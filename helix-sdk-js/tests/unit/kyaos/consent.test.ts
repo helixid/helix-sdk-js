@@ -412,7 +412,7 @@ describe('callWithConsent: the whole loop in one call', () => {
     const grant = await hop();
     const shop = service(new Set([grant.id]));
     const { fetch, calls } = helix({ [`POST ${HELIX}/v1/consent/grants`]: () => ({ status: 200, body: { grants: [grant] } }) });
-    const result = await consent.callWithConsent(CALL, { ...base, send: shop.send, fetch, grants: new consent.ConsentGrants(), onAuthorizationRequired: () => { throw new Error('asked'); } });
+    const result = await consent.callWithConsent(CALL, { ...base, forUser: 'ada', send: shop.send, fetch, grants: new consent.ConsentGrants(), onAuthorizationRequired: () => { throw new Error('asked'); } });
     expect(result).toMatchObject({ status: 'ok', grant: { id: grant.id } });
     expect(claimsOf(calls[0]!.request!)).toMatchObject({ iss: AGENT, requestId: 'req-1' });
     expect(calls).toHaveLength(1);
@@ -427,7 +427,7 @@ describe('callWithConsent: the whole loop in one call', () => {
       [`GET ${HELIX}/v1/consent/requests/req-1`]: () => ({ status: 200, body: { id: 'req-1', status: state, expiresAt: 1, ...(state === 'approved' ? { consentId: grant.id, hop: grant } : {}) } }),
     });
     const grants = new consent.ConsentGrants();
-    const options = { ...base, send: shop.send, fetch, grants, waitForUser: false };
+    const options = { ...base, forUser: 'ada', send: shop.send, fetch, grants, waitForUser: false };
     const first = await consent.callWithConsent(CALL, options);
     expect(first).toEqual({ status: 'authorization_required', authorizationUrl: PAGE, scopes: ['orders:read'], expiresAt: expect.any(Number), message: expect.any(String) });
     // Still deciding: the same link, and the service is not asked for another.
@@ -444,7 +444,7 @@ describe('callWithConsent: the whole loop in one call', () => {
     let answer: Answer = { status: 200, body: { id: 'req-1', status: 'denied', expiresAt: 1 } };
     const { fetch } = helix({ [`POST ${HELIX}/v1/consent/grants`]: () => ({ status: 200, body: {} }), [`GET ${HELIX}/v1/consent/requests/req-1`]: () => answer });
     const grants = new consent.ConsentGrants();
-    const options = { ...base, send: shop.send, fetch, grants, waitForUser: false };
+    const options = { ...base, forUser: 'ada', send: shop.send, fetch, grants, waitForUser: false };
     await consent.callWithConsent(CALL, options);
     expect((await consent.callWithConsent(CALL, options)).status).toBe('authorization_required');
     expect(shop.sent).toHaveLength(2);
@@ -457,18 +457,18 @@ describe('callWithConsent: the whole loop in one call', () => {
     const shop = service(new Set());
     const denied = helix({ [`GET ${HELIX}/v1/consent/requests/req-1`]: () => ({ status: 200, body: { id: 'req-1', status: 'denied', expiresAt: 1 } }) });
     const grants = new consent.ConsentGrants();
-    await expect(consent.callWithConsent(CALL, { ...base, send: shop.send, fetch: denied.fetch, grants })).rejects.toMatchObject({ reason: 'consent_not_approved' });
-    expect(grants.pending({ serviceDid: SERVICE })).toBeUndefined();
+    await expect(consent.callWithConsent(CALL, { ...base, forUser: 'ada', send: shop.send, fetch: denied.fetch, grants })).rejects.toMatchObject({ reason: 'consent_not_approved' });
+    expect(grants.pending({ serviceDid: SERVICE, user: 'ada' })).toBeUndefined();
     const slow = helix({ [`GET ${HELIX}/v1/consent/requests/req-1`]: () => ({ status: 200, body: { id: 'req-1', status: 'pending', expiresAt: 1 } }) });
-    await expect(consent.callWithConsent(CALL, { ...base, send: shop.send, fetch: slow.fetch, grants, timeoutMs: 0 })).rejects.toMatchObject({ reason: 'consent_timeout' });
+    await expect(consent.callWithConsent(CALL, { ...base, forUser: 'ada', send: shop.send, fetch: slow.fetch, grants, timeoutMs: 0 })).rejects.toMatchObject({ reason: 'consent_timeout' });
     // The user may still answer that link: a later call looks at it first.
-    expect(grants.pending({ serviceDid: SERVICE })?.authorizationUrl).toBe(PAGE);
+    expect(grants.pending({ serviceDid: SERVICE, user: 'ada' })?.authorizationUrl).toBe(PAGE);
     const broken = helix({ [`GET ${HELIX}/v1/consent/requests/req-1`]: () => { throw new Error('socket closed'); } });
-    await expect(consent.callWithConsent(CALL, { ...base, send: shop.send, fetch: broken.fetch, grants: new consent.ConsentGrants() })).rejects.toThrow('socket closed');
+    await expect(consent.callWithConsent(CALL, { ...base, forUser: 'ada', send: shop.send, fetch: broken.fetch, grants: new consent.ConsentGrants() })).rejects.toThrow('socket closed');
     // Signed by another key than the service's: the link is never shown.
     const forged = service(new Set(), { by: new EnvSigner({ did: SERVICE, envVar: 'K', env: { K: generateKeyPair().privateKey } }), authorizationUrl: 'https://evil.example/consent/x' });
     const shown = vi.fn();
-    await expect(consent.callWithConsent(CALL, { ...base, send: forged.send, fetch: helix({}).fetch, grants: new consent.ConsentGrants(), onAuthorizationRequired: shown })).rejects.toThrow();
+    await expect(consent.callWithConsent(CALL, { ...base, forUser: 'ada', send: forged.send, fetch: helix({}).fetch, grants: new consent.ConsentGrants(), onAuthorizationRequired: shown })).rejects.toThrow();
     expect(shown).not.toHaveBeenCalled();
   });
 
@@ -478,25 +478,25 @@ describe('callWithConsent: the whole loop in one call', () => {
     const shop = service(new Set([fresh.id]));
     const { fetch } = helix({ [`POST ${HELIX}/v1/consent/grants`]: () => ({ status: 200, body: { grants: [fresh] } }) });
     const grants = new consent.ConsentGrants();
-    grants.put({ serviceDid: SERVICE }, withdrawn);
-    const result = await consent.callWithConsent(CALL, { ...base, send: shop.send, fetch, grants });
+    grants.put({ serviceDid: SERVICE, user: 'ada' }, withdrawn);
+    const result = await consent.callWithConsent(CALL, { ...base, forUser: 'ada', send: shop.send, fetch, grants });
     expect(result).toMatchObject({ status: 'ok', grant: { id: fresh.id } });
     expect(shop.sent.map((request) => chainOf(request)?.[0]?.id)).toEqual([withdrawn.id, undefined, fresh.id]);
-    expect(grants.get({ serviceDid: SERVICE })?.id).toBe(fresh.id);
+    expect(grants.get({ serviceDid: SERVICE, user: 'ada' })?.id).toBe(fresh.id);
     // The service is down: the grant stays, and the error is not hidden behind a second attempt.
     const down = vi.fn(async () => { throw Object.assign(new Error('bad gateway'), { status: 502 }); });
-    await expect(consent.callWithConsent(CALL, { ...base, send: down, fetch, grants })).rejects.toThrow('bad gateway');
+    await expect(consent.callWithConsent(CALL, { ...base, forUser: 'ada', send: down, fetch, grants })).rejects.toThrow('bad gateway');
     expect(down).toHaveBeenCalledTimes(1);
-    expect(grants.get({ serviceDid: SERVICE })?.id).toBe(fresh.id);
+    expect(grants.get({ serviceDid: SERVICE, user: 'ada' })?.id).toBe(fresh.id);
     // A refusal with no grant in hand is not a consent matter (the agent itself is refused).
     const refusing = vi.fn(async () => { throw Object.assign(new Error('revoked agent'), { httpStatus: 403 }); });
-    await expect(consent.callWithConsent(CALL, { ...base, send: refusing, fetch, grants: new consent.ConsentGrants() })).rejects.toThrow('revoked agent');
+    await expect(consent.callWithConsent(CALL, { ...base, forUser: 'ada', send: refusing, fetch, grants: new consent.ConsentGrants() })).rejects.toThrow('revoked agent');
     expect(refusing).toHaveBeenCalledTimes(1);
     // The grant is refused and so is the call without it.
     const never = vi.fn(async () => { throw Object.assign(new Error('refused'), { httpStatus: 403 }); });
-    await expect(consent.callWithConsent(CALL, { ...base, send: never, fetch, grants })).rejects.toThrow('refused');
+    await expect(consent.callWithConsent(CALL, { ...base, forUser: 'ada', send: never, fetch, grants })).rejects.toThrow('refused');
     expect(never).toHaveBeenCalledTimes(2);
-    expect(grants.get({ serviceDid: SERVICE })).toBeUndefined();
+    expect(grants.get({ serviceDid: SERVICE, user: 'ada' })).toBeUndefined();
   });
 
   it('a service that asks although the grant was carried gets a new one; a grant past its end is not sent', async () => {
@@ -510,15 +510,15 @@ describe('callWithConsent: the whole loop in one call', () => {
     };
     const { fetch } = helix({ [`POST ${HELIX}/v1/consent/grants`]: () => ({ status: 200, body: { grants: [wider] } }) });
     const grants = new consent.ConsentGrants();
-    grants.put({ serviceDid: SERVICE }, narrow);
-    expect(await consent.callWithConsent(CALL, { ...base, send, fetch, grants })).toMatchObject({ status: 'ok', grant: { id: wider.id } });
-    expect(grants.get({ serviceDid: SERVICE })?.id).toBe(wider.id);
+    grants.put({ serviceDid: SERVICE, user: 'ada' }, narrow);
+    expect(await consent.callWithConsent(CALL, { ...base, forUser: 'ada', send, fetch, grants })).toMatchObject({ status: 'ok', grant: { id: wider.id } });
+    expect(grants.get({ serviceDid: SERVICE, user: 'ada' })?.id).toBe(wider.id);
     let now = Date.now();
     const ended = new consent.ConsentGrants({ clock: () => now });
-    ended.put({ serviceDid: SERVICE }, (await hop({ validUntil: new Date(now + 1000).toISOString() })) as consent.ConsentHop);
+    ended.put({ serviceDid: SERVICE, user: 'ada' }, (await hop({ validUntil: new Date(now + 1000).toISOString() })) as consent.ConsentHop);
     now += 2000;
     sent.length = 0;
-    await consent.callWithConsent(CALL, { ...base, send, fetch, grants: ended, clock: () => now });
+    await consent.callWithConsent(CALL, { ...base, forUser: 'ada', send, fetch, grants: ended, clock: () => now });
     expect(chainOf(sent[0]!)).toBeUndefined();
   });
 
@@ -527,8 +527,8 @@ describe('callWithConsent: the whole loop in one call', () => {
     const shop = service(new Set([grant.id]));
     const { fetch } = helix({ [`POST ${HELIX}/v1/consent/grants`]: () => ({ status: 200, body: { grants: [grant] } }) });
     const signer = new EnvSigner({ did: AGENT, envVar: 'K', env: { K: generateKeyPair().privateKey } });
-    await consent.callWithConsent(CALL, { ...base, signer, send: shop.send, fetch });
-    await consent.callWithConsent(CALL, { ...base, signer, send: shop.send, fetch });
+    await consent.callWithConsent(CALL, { ...base, forUser: 'ada', signer, send: shop.send, fetch });
+    await consent.callWithConsent(CALL, { ...base, forUser: 'ada', signer, send: shop.send, fetch });
     expect(shop.sent.map((request) => chainOf(request)?.length)).toEqual([undefined, 1, 1]);
     // A service that needs no consent answers at once: no grant, no question.
     const open = vi.fn(async () => ({ structuredContent: { ok: true } }));
@@ -592,7 +592,7 @@ describe('consent that starts at the service: the agent side', () => {
     const grant = await hop();
     let answer: Answer = { status: 404, body: {} };
     const { fetch, calls } = helix({ [`POST ${HELIX}/v1/consent/challenges`]: () => answer });
-    const options = { signer: agentSigner, serviceDid: SERVICE, helixConsent: { helixUrl: `${HELIX}/`, ref: REF }, fetch };
+    const options = { signer: agentSigner, forUser: 'ada', serviceDid: SERVICE, helixConsent: { helixUrl: `${HELIX}/`, ref: REF }, fetch };
     expect(await consent.findChallengeConsent(options)).toBeUndefined();
     expect(claimsOf(calls[0]!.request!)).toMatchObject({ iss: AGENT, aud: `${HELIX}/v1/consent/challenges`, serviceDid: SERVICE, challengeRef: REF });
     answer = { status: 200, body: { id: 'r', status: 'approved', expiresAt: 1, consentId: grant.id, hop: grant } };
@@ -605,7 +605,7 @@ describe('consent that starts at the service: the agent side', () => {
     const grant = await hop();
     const answers: Answer[] = [{ status: 404, body: {} }, { status: 200, body: { id: 'r', status: 'pending', expiresAt: 1 } }, { status: 200, body: { id: 'r', status: 'approved', expiresAt: 1, consentId: grant.id, hop: grant } }];
     const { fetch } = helix({ [`POST ${HELIX}/v1/consent/challenges`]: () => answers.shift() ?? { status: 500, body: {} } });
-    const options = { signer: agentSigner, serviceDid: SERVICE, helixConsent: CONSENT, fetch, intervalMs: 1, sleep: async () => undefined };
+    const options = { signer: agentSigner, forUser: 'ada', serviceDid: SERVICE, helixConsent: CONSENT, fetch, intervalMs: 1, sleep: async () => undefined };
     expect(await consent.awaitChallengeConsent(options)).toMatchObject({ consentId: grant.id, helixUrl: HELIX, hop: { id: grant.id } });
     for (const status of ['denied', 'expired']) {
       const { fetch: refused } = helix({ [`POST ${HELIX}/v1/consent/challenges`]: () => ({ status: 200, body: { id: 'r', status, expiresAt: 1 } }) });
@@ -693,10 +693,10 @@ describe('consent that starts at the service: the agent side', () => {
     // Another person's label: nothing filed for her, so she is asked.
     const other = await consent.callWithConsent(CALL, { ...base, send: service.send, fetch, grants: new consent.ConsentGrants(), forUser: 'traveller-grace', waitForUser: false });
     expect(other).toMatchObject({ status: 'authorization_required' });
-    // No label at all: no filed lookup is made.
-    const before = calls.filter((call) => call.url.endsWith('/v1/consent/grants')).length;
-    await consent.callWithConsent(CALL, { ...base, send: service.send, fetch, grants: new consent.ConsentGrants(), waitForUser: false });
-    expect(calls.filter((call) => call.url.endsWith('/v1/consent/grants')).length).toBe(before);
+    // No label at all: refused before Helix is asked anything.
+    const before = calls.length;
+    await expect(consent.callWithConsent(CALL, { ...base, send: service.send, fetch, grants: new consent.ConsentGrants(), waitForUser: false })).rejects.toMatchObject({ reason: 'for_user_required' });
+    expect(calls.length).toBe(before);
   });
 
   it('asks the user when the filed grant does not cover the request, or Helix cannot be asked', async () => {
@@ -725,14 +725,45 @@ describe('consent that starts at the service: the agent side', () => {
   it("refuses a challenge whose Helix the service's DID document does not name, before asking any Helix", async () => {
     const service = shop(new Set(), { helixUrl: 'https://evil.example', ref: REF });
     const { fetch, calls } = helix({});
-    await expect(consent.callWithConsent(CALL, { ...base, send: service.send, fetch })).rejects.toMatchObject({ reason: 'helix_url_mismatch' });
+    await expect(consent.callWithConsent(CALL, { ...base, forUser: 'ada', send: service.send, fetch })).rejects.toMatchObject({ reason: 'helix_url_mismatch' });
     expect(calls).toEqual([]);
   });
 
   it("refuses a challenge whose helixConsent is not one", async () => {
     for (const helixConsent of ['x', { helixUrl: 'ftp://h', ref: REF }, { helixUrl: 'not a url', ref: REF }, { helixUrl: HELIX, ref: 'short' }, { ref: REF }]) {
       const service = shop(new Set(), helixConsent);
-      await expect(consent.callWithConsent(CALL, { ...base, send: service.send, fetch: helix({}).fetch })).rejects.toMatchObject({ reason: 'challenge_malformed' });
+      await expect(consent.callWithConsent(CALL, { ...base, forUser: 'ada', send: service.send, fetch: helix({}).fetch })).rejects.toMatchObject({ reason: 'challenge_malformed' });
     }
+  });
+
+  it('needs the label once the service asks for consent: nothing is asked or shown without one, and `user` counts as it', async () => {
+    const grant = await hop();
+    for (const label of [{}, { forUser: '' }, { user: '' }]) {
+      const service = shop(new Set([grant.id]));
+      const { fetch, calls } = helix({});
+      const shown = vi.fn();
+      const refused = consent.callWithConsent(CALL, { ...base, ...label, send: service.send, fetch, grants: new consent.ConsentGrants(), onAuthorizationRequired: shown });
+      await expect(refused).rejects.toBeInstanceOf(ConsentFlowError);
+      await expect(refused).rejects.toMatchObject({ reason: 'for_user_required', httpStatus: 400, message: consent.FOR_USER_REQUIRED_MESSAGE });
+      expect(calls).toEqual([]);
+      expect(shown).not.toHaveBeenCalled();
+      expect(service.sent).toHaveLength(1);
+    }
+    // The earlier name is the label too.
+    const service = shop(new Set([grant.id]));
+    const { fetch } = helix({ [`POST ${HELIX}/v1/consent/grants`]: () => ({ status: 200, body: { grants: [grant] } }) });
+    expect(await consent.callWithConsent(CALL, { ...base, user: 'ada', send: service.send, fetch, grants: new consent.ConsentGrants() })).toMatchObject({ status: 'ok', grant: { id: grant.id } });
+    // A service that needs no consent: no label needed.
+    const open = vi.fn(async () => ({ content: [{ type: 'text', text: 'ok' }] }));
+    expect(await consent.callWithConsent(CALL, { ...base, send: open, fetch, grants: new consent.ConsentGrants() })).toMatchObject({ status: 'ok' });
+  });
+
+  it('the lookups that start or wait on consent need the label, and send nothing without one', async () => {
+    const { fetch, calls } = helix({});
+    const unlabelled = { signer: agentSigner, serviceDid: SERVICE, helixConsent: CONSENT, fetch } as unknown as Parameters<typeof consent.findChallengeConsent>[0];
+    await expect(consent.findChallengeConsent(unlabelled)).rejects.toMatchObject({ reason: 'for_user_required' });
+    await expect(consent.awaitChallengeConsent({ ...unlabelled, forUser: '' })).rejects.toMatchObject({ reason: 'for_user_required' });
+    await expect(consent.findFiledConsentGrants({ helixUrl: HELIX, signer: agentSigner, serviceDid: SERVICE, fetch } as unknown as Parameters<typeof consent.findFiledConsentGrants>[0])).rejects.toMatchObject({ reason: 'for_user_required' });
+    expect(calls).toEqual([]);
   });
 });
