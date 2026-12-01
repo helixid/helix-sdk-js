@@ -1,6 +1,6 @@
 {
   "name": "@helixid/mcp-middleware",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "description": "HelixID middleware for Model Context Protocol (MCP) servers: in-process KYA-OS request-proof and delegation-chain verification with scope enforcement, sessions, replay store and response proofs.",
   "type": "module",
   "license": "Apache-2.0",
