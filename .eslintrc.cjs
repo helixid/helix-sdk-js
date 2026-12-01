@@ -50,10 +50,6 @@ module.exports = {
       parserOptions: { project: ['./mcp-server/tsconfig.eslint.json'] },
     },
     {
-      files: ['widget/**/*.ts'],
-      parserOptions: { project: ['./widget/tsconfig.eslint.json'] },
-    },
-    {
       files: ['**/tests/**/*.ts', '**/*.test.ts', 'vitest.config.ts'],
       rules: {
         '@typescript-eslint/no-explicit-any': 'off',

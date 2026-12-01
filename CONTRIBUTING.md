@@ -1,8 +1,7 @@
 # Contributing to the HelixID JavaScript SDK
 
 This repository is the JavaScript/TypeScript SDK workspace: the SDK itself,
-the CLI, the LangChain and MCP middleware, the Hedera DID method, and the
-browser consent widget.
+the CLI, the LangChain and MCP middleware, and the Hedera DID method.
 
 This is the code that runs inside other people's agents and services — it
 holds wallets and builds presentations — so correctness and clear public
@@ -32,10 +31,7 @@ consumers as soon as it lands on `main`, so treat `main` as released.
 1. **Framework middleware** — integrations for additional agent frameworks.
    Follow the pattern in `langchain/` and `mcp-middleware/`.
 2. **DID methods** — additional resolvers, following `did-hedera/`.
-3. **Widget** — accessibility, and making sure the consent UI renders scopes
-   truthfully. A widget that misstates what is being approved is a security bug,
-   not a cosmetic one.
-4. **Bug reports** with a minimal reproduction.
+3. **Bug reports** with a minimal reproduction.
 
 ---
 
@@ -79,7 +75,7 @@ pnpm typecheck
 ```
 
 Turbo caches by package, so a second run only rebuilds what changed. To work on
-one package, filter it: `pnpm --filter @helixid/widget test`.
+one package, filter it: `pnpm --filter @helixid/mcp-middleware test`.
 
 ---
 
@@ -95,12 +91,11 @@ helix-sdk-js/
 ├── langchain/        # @helixid/langchain — LangChain/LangGraph adapter
 ├── mcp-middleware/   # @helixid/mcp-middleware — MCP verification middleware
 ├── mcp-server/       # @helixid/mcp-server
-├── widget/           # @helixid/widget — browser consent widget
 └── fixtures/         # shared test fixtures
 ```
 
-`helix-sdk-js/` and `widget/` are the highest-stakes: the first is the public API
-every consumer builds against, the second renders what a user is consenting to.
+`helix-sdk-js/` is the highest-stakes: it is the public API every consumer
+builds against.
 
 The rest of the system lives in separate repositories — see
 [Project Structure](https://docs.helixid.dev/get-started/project-structure).
@@ -231,7 +226,6 @@ Only maintainers merge. Do not merge your own PR even if you have permissions.
 - Wallet code must never log, serialize, or include key material in an error path.
 - Changes to verification or presentation-building require a second maintainer
   review and a threat-model note in the PR.
-- Widget changes that affect how scopes are displayed need a screenshot in the PR.
 
 ### Testing
 

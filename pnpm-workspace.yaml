@@ -6,4 +6,3 @@ packages:
   - 'mcp-middleware'
   - 'mcp-middleware/examples/*'
   - 'mcp-server'
-  - 'widget'
