@@ -60,6 +60,10 @@ import { didKeyDocument } from './verifier/resolve.js';
 export const CONSENT_REQUEST_TYP = 'helix-consent-request+jwt';
 export const CONSENT_LOOKUP_TYP = 'helix-consent-lookup+jwt';
 export const CONSENT_WITHDRAWAL_TYP = 'helix-consent-withdrawal+jwt';
+/** A service handing its logged-in user to Helix's consent page. */
+export const CONSENT_PASS_TYP = 'helix-consent-pass+jwt';
+/** The longest a consent pass may live; Helix refuses a longer one. */
+export const CONSENT_PASS_MAX_SECONDS = 120;
 
 export const ConsentReasons = {
   REQUEST_REFUSED: 'consent_request_refused',
@@ -186,6 +190,44 @@ export async function createConsentRequest(options: CreateConsentRequestOptions)
     throw new ConsentFlowError(ConsentReasons.REQUEST_REFUSED, 'Helix answered the consent request without an authorizationUrl', 502);
   }
   return created as CreatedConsentRequest;
+}
+
+export interface SignConsentPassOptions {
+  /** Helix's API base URL: the pass names the consent page `<helixUrl>/consent/<requestId>` as its audience. */
+  helixUrl: string;
+  /** The service's Signer: the same DID that signed the consent request. */
+  signer: Signer;
+  /** The consent request the pass opens (`CreatedConsentRequest.id`). */
+  requestId: string;
+  /** The user the service just logged in: the same id the consent request named. */
+  serviceUserId: string;
+  /** How long the pass lives, 1 to {@link CONSENT_PASS_MAX_SECONDS} seconds; default the maximum. */
+  ttlSeconds?: number | undefined;
+  now?: number | undefined;
+}
+
+/**
+ * Service side: the pass that opens Helix's consent page for one request and
+ * the user the service just logged in. Short-lived and used once: the service
+ * redirects its user with it at once ({@link consentPageUrl}). Helix opens the
+ * page only with it, so the page is no longer a link anyone it reaches could
+ * use.
+ */
+export async function signConsentPass(options: SignConsentPassOptions): Promise<string> {
+  const ttl = options.ttlSeconds ?? CONSENT_PASS_MAX_SECONDS;
+  if (!Number.isInteger(ttl) || ttl < 1 || ttl > CONSENT_PASS_MAX_SECONDS) {
+    throw new RangeError(`signConsentPass: ttlSeconds must be a whole number from 1 to ${CONSENT_PASS_MAX_SECONDS}`);
+  }
+  if (options.serviceUserId === '') throw new RangeError('signConsentPass: serviceUserId names the logged-in user');
+  const now = options.now ?? Date.now();
+  const body = { consentRequestId: options.requestId, serviceUserId: options.serviceUserId, exp: Math.floor(now / 1000) + ttl };
+  return signedRequest(body, options.signer, CONSENT_PASS_TYP, consentPageUrl(options.helixUrl, options.requestId), now);
+}
+
+/** Helix's consent page for `requestId`, with the service's `pass` when given (where the service redirects its user). */
+export function consentPageUrl(helixUrl: string, requestId: string, pass?: string): string {
+  const page = `${trimSlash(helixUrl)}/consent/${encodeURIComponent(requestId)}`;
+  return pass === undefined ? page : `${page}?pass=${encodeURIComponent(pass)}`;
 }
 
 export interface WithdrawConsentOptions {

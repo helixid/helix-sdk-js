@@ -139,6 +139,34 @@ describe('service side', () => {
   });
 });
 
+describe('the consent pass: the service hands its logged-in user to Helix', () => {
+  it('signs a pass for one request and one user, the page as its audience, short-lived, used once', async () => {
+    const signer = didKeySigner();
+    const now = Date.parse('2026-12-01T10:00:00Z');
+    const pass = await consent.signConsentPass({ helixUrl: `${HELIX}/`, signer, requestId: 'req-1', serviceUserId: 'ada', now });
+
+    expect(readJwsHeader(pass).typ).toBe(consent.CONSENT_PASS_TYP);
+    const { payload } = await verifyJwsByKid(pass, async (did: string) => didKeyDocument(did) as never, { expectedDid: signer.did });
+    expect(payload).toMatchObject({ iss: signer.did, aud: `${HELIX}/consent/req-1`, consentRequestId: 'req-1', serviceUserId: 'ada', iat: now / 1000, exp: now / 1000 + 120 });
+    expect(typeof (payload as { jti?: unknown }).jti).toBe('string');
+    const shorter = await consent.signConsentPass({ helixUrl: HELIX, signer, requestId: 'req-1', serviceUserId: 'ada', ttlSeconds: 30, now });
+    expect(JSON.parse(Buffer.from(shorter.split('.')[1]!, 'base64url').toString()).exp).toBe(now / 1000 + 30);
+  });
+
+  it('refuses a lifetime Helix would refuse, and no user', async () => {
+    const signer = didKeySigner();
+    for (const ttlSeconds of [0, 121, 1.5]) {
+      await expect(consent.signConsentPass({ helixUrl: HELIX, signer, requestId: 'r', serviceUserId: 'ada', ttlSeconds })).rejects.toThrow(/ttlSeconds/);
+    }
+    await expect(consent.signConsentPass({ helixUrl: HELIX, signer, requestId: 'r', serviceUserId: '' })).rejects.toThrow(/logged-in user/);
+  });
+
+  it('builds the page URL the service redirects to, with the pass in its query', () => {
+    expect(consent.consentPageUrl(`${HELIX}//`, 'a/b')).toBe(`${HELIX}/consent/a%2Fb`);
+    expect(consent.consentPageUrl(HELIX, 'req-1', 'x.y+z')).toBe(`${HELIX}/consent/req-1?pass=x.y%2Bz`);
+  });
+});
+
 describe('agent side', () => {
   it('finds the result of the consent request the page URL names', () => {
     expect(consent.consentResultUrl(`${HELIX}/consent/abc`)).toBe(`${HELIX}/v1/consent/requests/abc`);
