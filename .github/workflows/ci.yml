@@ -13,6 +13,28 @@ jobs:
       - name: Run actions/checkout@v4
         uses: actions/checkout@v4
 
+      # The tests read helix-core's cross-language fixtures (the sibling
+      # checkout ../helix-core/fixtures locally, or HELIX_CORE_FIXTURES_DIR).
+      # helix-core is public: its branch of the same name when it has one (a
+      # change made in both repos together), otherwise main.
+      - name: Pick the helix-core ref for its fixtures
+        id: core-ref
+        run: |
+          branch="${{ github.head_ref || github.ref_name }}"
+          if git ls-remote --exit-code --heads https://github.com/helixid/helix-core.git "$branch" >/dev/null; then
+            echo "ref=$branch" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out helix-core's fixtures
+        uses: actions/checkout@v4
+        with:
+          repository: helixid/helix-core
+          ref: ${{ steps.core-ref.outputs.ref }}
+          path: .ci/helix-core
+          sparse-checkout: fixtures
+
       - name: Run pnpm/action-setup@v4
         uses: pnpm/action-setup@v4
         with:
@@ -53,3 +75,5 @@ jobs:
       # thresholds without a decision on the intended target.
       - name: Test
         run: pnpm run test:unit
+        env:
+          HELIX_CORE_FIXTURES_DIR: ${{ github.workspace }}/.ci/helix-core/fixtures
