@@ -1,5 +1,14 @@
 # @helixid/sdk-js
 
+## 3.1.0
+
+### Minor Changes
+
+- cd19b47: S3 flow 1: `kyaos.connections` lets an agent link its user's upstream account (GitHub first) through Helix and get that user's upstream token by RFC 8693 token exchange (`connect`, `status`, `waitUntilActive`, `getToken`, `revoke`). Every call is a request the agent signs with its DID key. Each active connection carries the grant VC the user's consent produced (`connection.grant`); `getToken(..., { grant })` names it.
+- 851870b: `kyaos.connections`: `list(userRef)` returns the user's live connections held by the agent, and `disconnect({ connector, userRef, label? })` revokes every connection the agent holds there (each grant VC and its upstream tokens; `RevokeResult.connections` lists them). A user's connections at one connector live side by side; `getToken` by connector + user uses the newest whose grant covers the asked scope. `kyaos.connections.tools(client, { userRef })` returns them as two chat tools, `list_connections` and `disconnect_connection`, for the agent's LLM. All connector-agnostic.
+
+  `kyaos.connections` also knows the `github-app` connector (Helix's GitHub App): `repoScope('read' | 'write', 'owner/repo')` builds its per-repository scopes, and each `getToken` returns a GitHub installation token narrowed to the repositories and access asked.
+
 ## 3.0.0
 
 ### Major Changes
