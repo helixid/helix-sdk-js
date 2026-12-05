@@ -173,8 +173,11 @@ export interface ListOptions {
 }
 
 export interface RevokeResult {
+  /** The connection revoked (the newest one, when a disconnect by connector + user revoked several). */
   connection: Connection;
-  /** Whether the upstream (GitHub, ...) confirmed it dropped its token too. */
+  /** A disconnect by connector + user: every connection it revoked. */
+  connections?: Connection[];
+  /** Whether the upstream (GitHub, ...) confirmed it dropped its tokens too. */
   upstreamRevoked: boolean;
 }
 
@@ -185,13 +188,18 @@ export interface ConnectionsClient {
   list(userRef: string, options?: ListOptions): Promise<Connection[]>;
   /** Polls until the user finished (active), or throws when they declined, the link expired, or `timeoutMs` passed. */
   waitUntilActive(connectionId: string, options?: { timeoutMs?: number; intervalMs?: number }): Promise<Connection>;
+  /**
+   * The user's upstream token for one call. By connector + userRef, Helix uses
+   * the newest of the user's connections whose grant covers `options.scope`
+   * (a read grant and a later write grant can both be live).
+   */
   getToken(target: TokenTarget, options?: TokenOptions): Promise<UpstreamToken>;
   revoke(connectionId: string): Promise<RevokeResult>;
   /**
-   * Revokes a connection named like a token target: by id, or by connector +
-   * userRef (+ label when the user linked several accounts there). Helix revokes
-   * the grant VC and the upstream token. Throws `connection_not_found` when
-   * nothing active matches and `connection_ambiguous` when a label is needed.
+   * Revokes connections named like a token target: one by id, or every active
+   * connection of connector + userRef (+ label) - each a grant VC the user gave
+   * this agent there. Helix revokes the grants and the upstream tokens. Throws
+   * `connection_not_found` when nothing active matches.
    */
   disconnect(target: TokenTarget): Promise<RevokeResult>;
 }
@@ -402,7 +410,7 @@ export function tools(client: ConnectionsClient, options: ConnectionToolsOptions
     {
       name: 'disconnect_connection',
       description:
-        'Disconnect one of the user\'s connected accounts (for example their GitHub) from this agent. Helix revokes the agent\'s access and the service\'s token; the user must connect again to use it. Only call this when the user asks to disconnect. If the result says connection_ambiguous, ask which account (label) and call again.',
+        'Disconnect the user\'s connected account at one service (for example their GitHub) from this agent: every access the user gave this agent there. Helix revokes the agent\'s access and the service\'s tokens; the user must connect again to use it. Only call this when the user asks to disconnect.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -417,8 +425,8 @@ export function tools(client: ConnectionsClient, options: ConnectionToolsOptions
         if (connector === undefined) return { ok: false, error: 'connector_required', message: 'Name the service to disconnect' };
         const label = optionalText(input, 'label');
         try {
-          const { connection, upstreamRevoked } = await client.disconnect({ connector, userRef, ...(label === undefined ? {} : { label }) });
-          return { ok: true, disconnected: toolConnection(connection), upstreamRevoked };
+          const { connection, connections, upstreamRevoked } = await client.disconnect({ connector, userRef, ...(label === undefined ? {} : { label }) });
+          return { ok: true, disconnected: (connections ?? [connection]).map(toolConnection), upstreamRevoked };
         } catch (error) {
           return refused(error);
         }

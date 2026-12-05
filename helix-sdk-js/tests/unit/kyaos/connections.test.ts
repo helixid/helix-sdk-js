@@ -247,7 +247,14 @@ describe('kyaos.connections', () => {
       { body: { connections: [] } },
       { status: 503, body: { error: { code: 'unavailable', message: 'down' } } },
       { body: { connection: connection({ status: 'revoked', account: { id: '7', login: null } }), upstreamRevoked: true } },
-      { status: 409, body: { error: { code: 'connection_ambiguous', message: 'Several accounts are connected; name one by label' } } },
+      {
+        body: {
+          connection: connection({ status: 'revoked', scopes: ['repo'] }),
+          connections: [connection({ status: 'revoked', scopes: ['repo'] }), connection({ status: 'revoked', scopes: ['read:user'] })],
+          upstreamRevoked: false,
+        },
+      },
+      { status: 404, body: { error: { code: 'connection_not_found', message: 'No active connection matches' } } },
       { throws: new Error('offline') },
     ]);
     const [list, disconnect] = connections.tools(c, { userRef: 'user-42' });
@@ -270,14 +277,20 @@ describe('kyaos.connections', () => {
     expect(await disconnect!.execute({})).toEqual({ ok: false, error: 'connector_required', message: 'Name the service to disconnect' });
     expect(await disconnect!.execute({ connector: 'github', label: '' })).toEqual({
       ok: true,
-      disconnected: { connector: 'github', label: 'default', account: '7', status: 'revoked', scopes: ['repo'] },
+      disconnected: [{ connector: 'github', label: 'default', account: '7', status: 'revoked', scopes: ['repo'] }],
       upstreamRevoked: true,
     });
     expect((await signed(stand.calls[3]!.headers[connections.SIGNED_REQUEST_HEADER])).claims).not.toHaveProperty('label');
+    // Several grants at that service: every one revoked, all reported.
+    expect(await disconnect!.execute({ connector: 'github' })).toMatchObject({
+      ok: true,
+      disconnected: [{ scopes: ['repo'] }, { scopes: ['read:user'] }],
+      upstreamRevoked: false,
+    });
     expect(await disconnect!.execute({ connector: 'github', label: 'work' })).toEqual({
       ok: false,
-      error: 'connection_ambiguous',
-      message: 'Several accounts are connected; name one by label',
+      error: 'connection_not_found',
+      message: 'No active connection matches',
     });
     // Helix unreachable: no Helix code, the SDK's reason.
     expect(await disconnect!.execute({ connector: 'github' })).toMatchObject({ ok: false, error: 'connection_unreachable' });
