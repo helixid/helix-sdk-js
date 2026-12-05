@@ -14,7 +14,20 @@
  * // show authorizationUrl to the user; they approve on Helix, then sign in at GitHub
  * await connections.waitUntilActive(connection.id);
  * const { accessToken } = await connections.getToken({ connection: connection.id }, { resource: 'https://api.github.com' });
+ * // later, when the user asks: what is linked, and unlink it
+ * await connections.list('user-42');
+ * await connections.disconnect({ connector: 'github', userRef: 'user-42' });
  * ```
+ *
+ * `tools(client, { userRef })` gives the same two as chat tools
+ * (`list_connections`, `disconnect_connection`) for the agent's LLM, so a user
+ * can say "disconnect my GitHub" without the developer writing that path.
+ * Nothing in here is connector-specific: every connector Helix runs works the same way.
+ *
+ * Connectors: `github` (GitHub OAuth App; GitHub's own scopes such as `repo`)
+ * and `github-app` (Helix's GitHub App; per-repository scopes from
+ * `repoScope('read' | 'write', 'owner/repo')`, and every token GitHub narrows
+ * to the asked repositories and access).
  *
  * Every call is a request the agent signs with its DID key (a compact EdDSA
  * JWS with a typ per kind, the route's URL as audience and a single-use jti),
@@ -42,7 +55,19 @@ export const ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token'
 export const SIGNED_REQUEST_HEADER = 'x-helix-request';
 
 /** The `resource` each built-in connector's tokens are for. */
-export const CONNECTOR_RESOURCES: Readonly<Record<string, string>> = { github: 'https://api.github.com' };
+export const CONNECTOR_RESOURCES: Readonly<Record<string, string>> = { github: 'https://api.github.com', 'github-app': 'https://api.github.com' };
+
+/**
+ * A `github-app` scope: one repository, read (clone, fetch) or write (also
+ * push). Helix mints each token from its GitHub App narrowed to exactly the
+ * repositories and access asked, so GitHub itself refuses anything else.
+ */
+export function repoScope(access: 'read' | 'write', repository: string): string {
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/.test(repository)) {
+    throw new ConnectionFlowError(ConnectionReasons.REFUSED, `Not an owner/repo name: ${repository}`, 400, 'invalid_scope');
+  }
+  return `repo:${access}:${repository}`;
+}
 
 export type ConnectionStatus = 'pending' | 'authorizing' | 'active' | 'denied' | 'expired' | 'revoked';
 
@@ -142,13 +167,33 @@ export class ConnectionFlowError extends HelixError {
 const defaultFetch: ConnectionsFetch = (url, init) => globalThis.fetch(url, init as RequestInit) as unknown as ReturnType<ConnectionsFetch>;
 const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+export interface ListOptions {
+  /** Only this connector's connections. */
+  connector?: string;
+}
+
+export interface RevokeResult {
+  connection: Connection;
+  /** Whether the upstream (GitHub, ...) confirmed it dropped its token too. */
+  upstreamRevoked: boolean;
+}
+
 export interface ConnectionsClient {
   connect(input: ConnectInput): Promise<ConnectResult>;
   status(connectionId: string): Promise<Connection>;
+  /** The user's live connections held by this agent (active, or still being linked), newest first. */
+  list(userRef: string, options?: ListOptions): Promise<Connection[]>;
   /** Polls until the user finished (active), or throws when they declined, the link expired, or `timeoutMs` passed. */
   waitUntilActive(connectionId: string, options?: { timeoutMs?: number; intervalMs?: number }): Promise<Connection>;
   getToken(target: TokenTarget, options?: TokenOptions): Promise<UpstreamToken>;
-  revoke(connectionId: string): Promise<{ connection: Connection; upstreamRevoked: boolean }>;
+  revoke(connectionId: string): Promise<RevokeResult>;
+  /**
+   * Revokes a connection named like a token target: by id, or by connector +
+   * userRef (+ label when the user linked several accounts there). Helix revokes
+   * the grant VC and the upstream token. Throws `connection_not_found` when
+   * nothing active matches and `connection_ambiguous` when a label is needed.
+   */
+  disconnect(target: TokenTarget): Promise<RevokeResult>;
 }
 
 export function createConnectionsClient(options: ConnectionsClientOptions): ConnectionsClient {
@@ -191,6 +236,7 @@ export function createConnectionsClient(options: ConnectionsClientOptions): Conn
   };
 
   const connectionUrl = (id: string): string => `${base}/v1/connections/${encodeURIComponent(id)}`;
+  const collectionUrl = `${base}/v1/connections`;
 
   const client: ConnectionsClient = {
     async connect(input) {
@@ -205,6 +251,14 @@ export function createConnectionsClient(options: ConnectionsClientOptions): Conn
     async status(connectionId) {
       const url = connectionUrl(connectionId);
       return (await call(url, { method: 'GET', headers: { [SIGNED_REQUEST_HEADER]: await sign({}, CONNECTION_READ_TYP, url) } })) as Connection;
+    },
+
+    async list(userRef, listOptions = {}) {
+      const claims = { userRef, ...(listOptions.connector === undefined ? {} : { connector: listOptions.connector }) };
+      const body = (await call(collectionUrl, { method: 'GET', headers: { [SIGNED_REQUEST_HEADER]: await sign(claims, CONNECTION_READ_TYP, collectionUrl) } })) as {
+        connections: Connection[];
+      };
+      return body.connections;
     },
 
     async waitUntilActive(connectionId, wait = {}) {
@@ -253,11 +307,122 @@ export function createConnectionsClient(options: ConnectionsClientOptions): Conn
 
     async revoke(connectionId) {
       const url = connectionUrl(connectionId);
-      return (await call(url, { method: 'DELETE', headers: { [SIGNED_REQUEST_HEADER]: await sign({}, CONNECTION_REVOCATION_TYP, url) } })) as {
-        connection: Connection;
-        upstreamRevoked: boolean;
-      };
+      return (await call(url, { method: 'DELETE', headers: { [SIGNED_REQUEST_HEADER]: await sign({}, CONNECTION_REVOCATION_TYP, url) } })) as RevokeResult;
+    },
+
+    async disconnect(target) {
+      if ('connection' in target) return client.revoke(target.connection);
+      const claims = { connector: target.connector, userRef: target.userRef, ...(target.label === undefined ? {} : { label: target.label }) };
+      return (await call(collectionUrl, {
+        method: 'DELETE',
+        headers: { [SIGNED_REQUEST_HEADER]: await sign(claims, CONNECTION_REVOCATION_TYP, collectionUrl) },
+      })) as RevokeResult;
     },
   };
   return client;
+}
+
+/**
+ * A chat tool for the agent's LLM: a name, what it does, a JSON Schema for its
+ * input, and `execute`. The shape maps directly onto MCP tools, Anthropic and
+ * OpenAI tool definitions, or a LangChain tool.
+ */
+export interface ConnectionTool {
+  name: 'list_connections' | 'disconnect_connection';
+  description: string;
+  inputSchema: {
+    type: 'object';
+    properties: Record<string, { type: 'string'; description: string }>;
+    required: string[];
+    additionalProperties: false;
+  };
+  /** Never throws for something Helix refused: returns `{ ok: false, error, message }` so the model can tell the user or ask which one. */
+  execute(input: Record<string, unknown>): Promise<unknown>;
+}
+
+export interface ConnectionToolsOptions {
+  /** The user the conversation is with: the same `userRef` the agent connected them under. */
+  userRef: string;
+}
+
+interface ToolConnection {
+  connector: string;
+  label: string;
+  account: string | null;
+  status: ConnectionStatus;
+  scopes: string[];
+}
+
+const toolConnection = (connection: Connection): ToolConnection => ({
+  connector: connection.connector,
+  label: connection.label,
+  account: connection.account?.login ?? connection.account?.id ?? null,
+  status: connection.status,
+  scopes: connection.scopes,
+});
+
+const optionalText = (input: Record<string, unknown>, key: string): string | undefined => {
+  const value = input[key];
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+};
+
+const refused = (error: unknown): { ok: false; error: string; message: string } => {
+  if (error instanceof ConnectionFlowError) return { ok: false, error: error.helixCode ?? error.reason, message: error.message };
+  throw error;
+};
+
+/**
+ * Two chat tools over `client` for one user: `list_connections` (what the user
+ * has linked through this agent) and `disconnect_connection` (unlink one; Helix
+ * revokes the grant and the upstream token). Pass them to the agent's LLM.
+ */
+export function tools(client: ConnectionsClient, options: ConnectionToolsOptions): ConnectionTool[] {
+  const { userRef } = options;
+  return [
+    {
+      name: 'list_connections',
+      description:
+        'List the accounts the user has connected to this agent through Helix (for example GitHub), with the account name, status and scopes. Use it when the user asks what is connected, or before disconnecting.',
+      inputSchema: {
+        type: 'object',
+        properties: { connector: { type: 'string', description: 'Only this service, e.g. "github". Leave out for all.' } },
+        required: [],
+        additionalProperties: false,
+      },
+      async execute(input) {
+        try {
+          const connector = optionalText(input, 'connector');
+          const connections = await client.list(userRef, connector === undefined ? {} : { connector });
+          return { ok: true, connections: connections.map(toolConnection) };
+        } catch (error) {
+          return refused(error);
+        }
+      },
+    },
+    {
+      name: 'disconnect_connection',
+      description:
+        'Disconnect one of the user\'s connected accounts (for example their GitHub) from this agent. Helix revokes the agent\'s access and the service\'s token; the user must connect again to use it. Only call this when the user asks to disconnect. If the result says connection_ambiguous, ask which account (label) and call again.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          connector: { type: 'string', description: 'The service to disconnect, e.g. "github".' },
+          label: { type: 'string', description: 'Which account, when the user connected several at that service (from list_connections).' },
+        },
+        required: ['connector'],
+        additionalProperties: false,
+      },
+      async execute(input) {
+        const connector = optionalText(input, 'connector');
+        if (connector === undefined) return { ok: false, error: 'connector_required', message: 'Name the service to disconnect' };
+        const label = optionalText(input, 'label');
+        try {
+          const { connection, upstreamRevoked } = await client.disconnect({ connector, userRef, ...(label === undefined ? {} : { label }) });
+          return { ok: true, disconnected: toolConnection(connection), upstreamRevoked };
+        } catch (error) {
+          return refused(error);
+        }
+      },
+    },
+  ];
 }
