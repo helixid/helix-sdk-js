@@ -258,10 +258,10 @@ describe('kyaos.connections', () => {
       { throws: new Error('offline') },
     ]);
     const [list, disconnect] = connections.tools(c, { userRef: 'user-42' });
+    expect(disconnect!.inputSchema.required).toEqual([]);
     expect(list!.name).toBe('list_connections');
     expect(list!.inputSchema).toMatchObject({ type: 'object', required: [], additionalProperties: false });
     expect(disconnect!.name).toBe('disconnect_connection');
-    expect(disconnect!.inputSchema.required).toEqual(['connector']);
 
     expect(await list!.execute({})).toEqual({
       ok: true,
@@ -274,7 +274,6 @@ describe('kyaos.connections', () => {
     expect((await signed(stand.calls[1]!.headers[connections.SIGNED_REQUEST_HEADER])).claims).toMatchObject({ userRef: 'user-42', connector: 'github' });
     expect(await list!.execute({})).toEqual({ ok: false, error: 'unavailable', message: 'down' });
 
-    expect(await disconnect!.execute({})).toEqual({ ok: false, error: 'connector_required', message: 'Name the service to disconnect' });
     expect(await disconnect!.execute({ connector: 'github', label: '' })).toEqual({
       ok: true,
       disconnected: [{ connector: 'github', label: 'default', account: '7', status: 'revoked', scopes: ['repo'] }],
@@ -294,6 +293,40 @@ describe('kyaos.connections', () => {
     });
     // Helix unreachable: no Helix code, the SDK's reason.
     expect(await disconnect!.execute({ connector: 'github' })).toMatchObject({ ok: false, error: 'connection_unreachable' });
+  });
+
+  it('disconnect_connection with no service named: the only connected account goes, several are listed back', async () => {
+    const read = connection({ id: 'conn_r', connector: 'github-app', label: 'default', scopes: ['repo:read:o/r'] });
+    const write = connection({ id: 'conn_w', connector: 'github-app', label: 'default', scopes: ['repo:write:o/r'] });
+    const { stand, connections: c } = client([
+      // One account (a read and a later write grant there, plus one still being linked): disconnected straight away.
+      { body: { connections: [write, read, connection({ connector: 'slack', status: 'pending' })] } },
+      { body: { connection: { ...write, status: 'revoked' }, connections: [{ ...write, status: 'revoked' }, { ...read, status: 'revoked' }], upstreamRevoked: true } },
+      // Two accounts: nothing revoked, the model gets the list to ask from.
+      { body: { connections: [read, connection({ connector: 'github-app', label: 'work' })] } },
+      // Nothing connected.
+      { body: { connections: [connection({ status: 'pending' })] } },
+      // Helix unreachable while listing.
+      { status: 503, body: { error: { code: 'unavailable', message: 'down' } } },
+    ]);
+    const [, disconnect] = connections.tools(c, { userRef: 'user-42' });
+
+    expect(await disconnect!.execute({})).toMatchObject({ ok: true, disconnected: [{ scopes: ['repo:write:o/r'] }, { scopes: ['repo:read:o/r'] }], upstreamRevoked: true });
+    expect((await signed(stand.calls[1]!.headers[connections.SIGNED_REQUEST_HEADER])).claims).toMatchObject({ userRef: 'user-42', connector: 'github-app', label: 'default' });
+
+    expect(await disconnect!.execute({ connector: '  ' })).toEqual({
+      ok: false,
+      error: 'connector_required',
+      message: 'The user has several connected accounts: ask which one to disconnect',
+      connections: [
+        { connector: 'github-app', label: 'default', account: 'octocat', status: 'active', scopes: ['repo:read:o/r'] },
+        { connector: 'github-app', label: 'work', account: 'octocat', status: 'active', scopes: ['repo'] },
+      ],
+    });
+    expect(await disconnect!.execute({})).toEqual({ ok: false, error: 'connection_not_found', message: 'The user has nothing connected to disconnect' });
+    expect(await disconnect!.execute({})).toEqual({ ok: false, error: 'unavailable', message: 'down' });
+    // Only lists and the one disconnect went out.
+    expect(stand.calls.map((call) => call.method)).toEqual(['GET', 'DELETE', 'GET', 'GET', 'GET']);
   });
 
   it('tools rethrow what is not a Helix refusal', async () => {
