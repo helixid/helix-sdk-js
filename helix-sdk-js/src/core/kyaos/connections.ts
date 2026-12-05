@@ -410,21 +410,34 @@ export function tools(client: ConnectionsClient, options: ConnectionToolsOptions
     {
       name: 'disconnect_connection',
       description:
-        'Disconnect the user\'s connected account at one service (for example their GitHub) from this agent: every access the user gave this agent there. Helix revokes the agent\'s access and the service\'s tokens; the user must connect again to use it. Only call this when the user asks to disconnect.',
+        'Disconnect the user\'s connected account at one service (for example their GitHub) from this agent: every access the user gave this agent there. Helix revokes the agent\'s access and the service\'s tokens; the user must connect again to use it. Only call this when the user asks to disconnect. When the user does not say which service, leave connector out: with only one connected account it is disconnected; with several, the answer lists them so you can ask which one.',
       inputSchema: {
         type: 'object',
         properties: {
-          connector: { type: 'string', description: 'The service to disconnect, e.g. "github".' },
+          connector: { type: 'string', description: 'The service to disconnect, e.g. "github". Leave out when the user did not say.' },
           label: { type: 'string', description: 'Which account, when the user connected several at that service (from list_connections).' },
         },
-        required: ['connector'],
+        required: [],
         additionalProperties: false,
       },
       async execute(input): Promise<unknown> {
-        const connector = optionalText(input, 'connector');
-        if (connector === undefined) return { ok: false, error: 'connector_required', message: 'Name the service to disconnect' };
-        const label = optionalText(input, 'label');
+        let connector = optionalText(input, 'connector');
+        let label = optionalText(input, 'label');
         try {
+          if (connector === undefined) {
+            // No service named: unambiguous only when the user has one connected
+            // account (one connector + label; a read and a later write grant
+            // there are the same account and go together).
+            const active = (await client.list(userRef)).filter((connection) => connection.status === 'active');
+            const accounts = new Map(active.map((connection) => [`${connection.connector}\u0000${connection.label}`, connection]));
+            if (accounts.size === 0) return { ok: false, error: 'connection_not_found', message: 'The user has nothing connected to disconnect' };
+            if (accounts.size > 1) {
+              return { ok: false, error: 'connector_required', message: 'The user has several connected accounts: ask which one to disconnect', connections: active.map(toolConnection) };
+            }
+            const [only] = [...accounts.values()] as [Connection];
+            connector = only.connector;
+            label = only.label;
+          }
           const { connection, connections, upstreamRevoked } = await client.disconnect({ connector, userRef, ...(label === undefined ? {} : { label }) });
           return { ok: true, disconnected: (connections ?? [connection]).map(toolConnection), upstreamRevoked };
         } catch (error) {
