@@ -389,7 +389,7 @@ export function tools(client: ConnectionsClient, options: ConnectionToolsOptions
         required: [],
         additionalProperties: false,
       },
-      async execute(input) {
+      async execute(input): Promise<unknown> {
         try {
           const connector = optionalText(input, 'connector');
           const connections = await client.list(userRef, connector === undefined ? {} : { connector });
@@ -412,7 +412,7 @@ export function tools(client: ConnectionsClient, options: ConnectionToolsOptions
         required: ['connector'],
         additionalProperties: false,
       },
-      async execute(input) {
+      async execute(input): Promise<unknown> {
         const connector = optionalText(input, 'connector');
         if (connector === undefined) return { ok: false, error: 'connector_required', message: 'Name the service to disconnect' };
         const label = optionalText(input, 'label');

@@ -203,4 +203,93 @@ describe('kyaos.connections', () => {
       globalThis.fetch = original;
     }
   });
+
+  it('list signs a read for /v1/connections with the user (and connector) in the claims', async () => {
+    const { stand, connections: c } = client([{ body: { connections: [connection()] } }, { body: { connections: [] } }]);
+    expect(await c.list('user-42')).toEqual([connection()]);
+    expect(await c.list('user-42', { connector: 'github-app' })).toEqual([]);
+    expect(stand.calls[0]).toMatchObject({ method: 'GET', url: `${HELIX}/v1/connections` });
+    const first = await signed(stand.calls[0]!.headers[connections.SIGNED_REQUEST_HEADER]);
+    expect(first.typ).toBe(connections.CONNECTION_READ_TYP);
+    expect(first.claims).toMatchObject({ userRef: 'user-42', aud: `${HELIX}/v1/connections` });
+    expect(first.claims).not.toHaveProperty('connector');
+    expect((await signed(stand.calls[1]!.headers[connections.SIGNED_REQUEST_HEADER])).claims).toMatchObject({ connector: 'github-app' });
+  });
+
+  it('disconnect revokes by id, or signs a revocation of connector + user (+ label) for /v1/connections', async () => {
+    const revoked = { connection: connection({ status: 'revoked' }), upstreamRevoked: true };
+    const { stand, connections: c } = client([{ body: revoked }, { body: revoked }, { body: revoked }]);
+    expect(await c.disconnect({ connection: 'conn_1' })).toEqual(revoked);
+    expect(stand.calls[0]).toMatchObject({ method: 'DELETE', url: `${HELIX}/v1/connections/conn_1` });
+    await c.disconnect({ connector: 'github', userRef: 'user-42' });
+    await c.disconnect({ connector: 'github', userRef: 'user-42', label: 'work' });
+    expect(stand.calls[1]).toMatchObject({ method: 'DELETE', url: `${HELIX}/v1/connections` });
+    const plain = await signed(stand.calls[1]!.headers[connections.SIGNED_REQUEST_HEADER]);
+    expect(plain.typ).toBe(connections.CONNECTION_REVOCATION_TYP);
+    expect(plain.claims).toMatchObject({ connector: 'github', userRef: 'user-42', aud: `${HELIX}/v1/connections` });
+    expect(plain.claims).not.toHaveProperty('label');
+    expect((await signed(stand.calls[2]!.headers[connections.SIGNED_REQUEST_HEADER])).claims).toMatchObject({ label: 'work' });
+  });
+
+  it('repoScope builds github-app scopes, and github-app tokens default to the GitHub API', async () => {
+    expect(connections.repoScope('read', 'harish/helix-demo')).toBe('repo:read:harish/helix-demo');
+    expect(connections.repoScope('write', 'o/r.x')).toBe('repo:write:o/r.x');
+    expect(() => connections.repoScope('read', 'not-a-repo')).toThrow('Not an owner/repo name: not-a-repo');
+    expect(connections.CONNECTOR_RESOURCES['github-app']).toBe('https://api.github.com');
+    const { stand, connections: c } = client([{ body: { access_token: 'ghs_1', expires_in: 3600, scope: 'repo:read:o/r' } }]);
+    await c.getToken({ connector: 'github-app', userRef: 'u' }, { scope: ['repo:read:o/r'] });
+    expect(new URLSearchParams(stand.calls[0]!.body).get('resource')).toBe('https://api.github.com');
+  });
+
+  it('tools: list_connections and disconnect_connection for one user, refusals returned to the model', async () => {
+    const { stand, connections: c } = client([
+      { body: { connections: [connection(), connection({ connector: 'github-app', account: null, status: 'pending', label: 'work' })] } },
+      { body: { connections: [] } },
+      { status: 503, body: { error: { code: 'unavailable', message: 'down' } } },
+      { body: { connection: connection({ status: 'revoked', account: { id: '7', login: null } }), upstreamRevoked: true } },
+      { status: 409, body: { error: { code: 'connection_ambiguous', message: 'Several accounts are connected; name one by label' } } },
+      { throws: new Error('offline') },
+    ]);
+    const [list, disconnect] = connections.tools(c, { userRef: 'user-42' });
+    expect(list!.name).toBe('list_connections');
+    expect(list!.inputSchema).toMatchObject({ type: 'object', required: [], additionalProperties: false });
+    expect(disconnect!.name).toBe('disconnect_connection');
+    expect(disconnect!.inputSchema.required).toEqual(['connector']);
+
+    expect(await list!.execute({})).toEqual({
+      ok: true,
+      connections: [
+        { connector: 'github', label: 'default', account: 'octocat', status: 'active', scopes: ['repo'] },
+        { connector: 'github-app', label: 'work', account: null, status: 'pending', scopes: ['repo'] },
+      ],
+    });
+    expect(await list!.execute({ connector: ' github ' })).toEqual({ ok: true, connections: [] });
+    expect((await signed(stand.calls[1]!.headers[connections.SIGNED_REQUEST_HEADER])).claims).toMatchObject({ userRef: 'user-42', connector: 'github' });
+    expect(await list!.execute({})).toEqual({ ok: false, error: 'unavailable', message: 'down' });
+
+    expect(await disconnect!.execute({})).toEqual({ ok: false, error: 'connector_required', message: 'Name the service to disconnect' });
+    expect(await disconnect!.execute({ connector: 'github', label: '' })).toEqual({
+      ok: true,
+      disconnected: { connector: 'github', label: 'default', account: '7', status: 'revoked', scopes: ['repo'] },
+      upstreamRevoked: true,
+    });
+    expect((await signed(stand.calls[3]!.headers[connections.SIGNED_REQUEST_HEADER])).claims).not.toHaveProperty('label');
+    expect(await disconnect!.execute({ connector: 'github', label: 'work' })).toEqual({
+      ok: false,
+      error: 'connection_ambiguous',
+      message: 'Several accounts are connected; name one by label',
+    });
+    // Helix unreachable: no Helix code, the SDK's reason.
+    expect(await disconnect!.execute({ connector: 'github' })).toMatchObject({ ok: false, error: 'connection_unreachable' });
+  });
+
+  it('tools rethrow what is not a Helix refusal', async () => {
+    const broken = {
+      list: async () => Promise.reject(new TypeError('bug')),
+      disconnect: async () => Promise.reject(new TypeError('bug')),
+    } as unknown as connections.ConnectionsClient;
+    const [list, disconnect] = connections.tools(broken, { userRef: 'u' });
+    await expect(list!.execute({})).rejects.toThrow('bug');
+    await expect(disconnect!.execute({ connector: 'github' })).rejects.toThrow('bug');
+  });
 });
