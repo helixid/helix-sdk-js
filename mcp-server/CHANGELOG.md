@@ -1,5 +1,12 @@
 # @helixid/mcp-server
 
+## 0.2.6
+
+### Patch Changes
+
+- Updated dependencies [2c414b0]
+  - @helixid/cli@0.6.0
+
 ## 0.2.5
 
 ### Patch Changes
