@@ -244,8 +244,10 @@ export interface ActivateOptions {
 }
 
 /**
- * `helix activate`: once `did.json` and `card.json` are published on the
- * owner's domain, checks they resolve and asks Helix to activate the agent.
+ * Own hosting: once `did.json` and `card.json` are published on the owner's
+ * domain, checks they resolve and asks Helix to check the published documents
+ * and activate the agent (`POST /v1/agents/:did/activate`). This is the same
+ * check as "Check now" on the agent in the console.
  */
 export async function activateAgent(options: ActivateOptions): Promise<HelixInitResult> {
   const files = filesIn(options.outDir);

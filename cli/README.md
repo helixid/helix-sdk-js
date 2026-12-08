@@ -123,14 +123,12 @@ The key is generated on this host. Only its public JWK and a proof of
 possession are sent. `./agent` gets `did.json`, `card.json`,
 `signing-key.env` (the private key, mode 0600) and `helix-agent.json`. With
 Helix hosting the agent is active at once. With your own domain, publish
-`did.json` and `card.json` where the output says, then:
-
-```bash
-helix activate --token enroll:... --out ./agent
-```
-
-Helix reads the documents from your domain and activates the agent only if
-they list the key you registered. For a loopback test domain, set
+`did.json` and `card.json` where the output says. Helix reads the documents
+from your domain and activates the agent only if they list the key you
+registered. It checks in the background; to check at once, open the agent in
+the console and choose "Check now" (or call `activateAgent()` from
+`@helixid/sdk-js`). `--no-activate` skips the check `helix init` makes right
+after enrolling. For a loopback test domain, set
 `HELIX_OUTBOUND_DEVELOPMENT=1`.
 
 ### `helix custody take`

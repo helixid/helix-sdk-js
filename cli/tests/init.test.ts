@@ -1,4 +1,4 @@
-// KYA-OS story F-3: `helix init`, `helix activate` and `helix custody take` against a local stand-in for the Helix API and an owner's domain.
+// KYA-OS story F-3: `helix init` and `helix custody take` against a local stand-in for the Helix API and an owner's domain.
 process.env['HELIX_OUTBOUND_DEVELOPMENT'] = '1';
 
 import { nextSteps } from '../src/commands/init.js';
@@ -10,13 +10,14 @@ import { join } from 'node:path';
 import * as ed25519 from '@noble/ed25519';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createProgram } from '../src/cli.js';
+import { activateAgent } from '@helixid/sdk-js';
 
 let server: Server;
 let origin: string;
 let host: string;
 const requests: { method: string; path: string; body: string }[] = [];
 const published = new Map<string, unknown>();
-let mode: { didHosting: 'helix' | 'own'; did: string; vcId?: boolean; hopsDone?: boolean } = { didHosting: 'helix', did: '' };
+let mode: { didHosting: 'helix' | 'own'; did: string; vcId?: boolean; hopsDone?: boolean; publishOnEnroll?: boolean } = { didHosting: 'helix', did: '' };
 
 function documents(did: string, kid: string, x: string, base: string) {
   return {
@@ -42,11 +43,18 @@ beforeAll(async () => {
       const kid = `${did}#key-1`;
       const base = `${origin}/agents/bot`;
       if (published.has(path)) return send(200, published.get(path));
+      if (path === '/v1/onboard') return send(200, { agentDid: 'did:web:example.com:agents:legacy', vcId: 'vc:onboard' });
       if (path === '/v1/agents/enroll/challenge') return send(200, { did, kid, nonce: 'ab'.repeat(32), keyCustody: 'self', didHosting: mode.didHosting, name: 'Bot', didDocumentUrl: `${base}/did.json`, cardUrl: `${base}/card.json` });
       if (path === '/v1/agents/enroll') {
         const parsed = JSON.parse(body) as { publicKeyJwk: { x: string } };
         const status = mode.didHosting === 'helix' ? 'active' : 'pending_resolution';
-        return send(201, { did, kid, keyCustody: 'self', didHosting: mode.didHosting, label: 'custody: self', status, documents: documents(did, kid, parsed.publicKeyJwk.x, base), ...(mode.vcId ? { vcId: 'vc:init' } : {}) });
+        const enrolled = documents(did, kid, parsed.publicKeyJwk.x, base);
+        if (mode.publishOnEnroll) {
+          // The owner's domain already serves the documents for the key being registered.
+          published.set('/agents/bot/did.json', enrolled.didDocument);
+          published.set('/agents/bot/card.json', enrolled.card);
+        }
+        return send(201, { did, kid, keyCustody: 'self', didHosting: mode.didHosting, label: 'custody: self', status, documents: enrolled, ...(mode.vcId ? { vcId: 'vc:init' } : {}) });
       }
       if (path === `/v1/agents/${did}/activate`) {
         // F-3 parity: the card comes back with the agent's attestations, for the owner to republish.
@@ -127,27 +135,45 @@ describe('helix init', () => {
     expect(printed).toContain('await EnvSigner.fromEnv()');
   });
 
-  it('own hosting: pending until published, then helix activate checks the domain and activates', async () => {
+  it('own hosting: pending until published, then activateAgent checks the domain and activates', async () => {
     mode = { didHosting: 'own', did: `did:web:${host}:agents:bot` };
     await run('init', '--token', 'enroll:t', '--out', out, '--api-url', origin, '--did', mode.did);
-    expect(stdout.join('\n')).toMatch(/Publish the two documents on your domain/);
-    expect(stdout.join('\n')).toMatch(/Helix activates the agent once both resolve/);
-    expect(stdout.join('\n')).not.toMatch(/then activate/);
+    const printed = stdout.join('\n');
+    expect(printed).toMatch(/Publish the two documents on your domain/);
+    expect(printed).toMatch(/Helix activates the agent once both resolve: it checks in the background/);
+    expect(printed).toContain('To check now: open the agent in the console and choose "Check now".');
+    expect(printed).not.toMatch(/helix activate/);
+    expect(printed).not.toMatch(/then activate/);
     expect(requests.some((request) => request.path.endsWith('/activate'))).toBe(false);
     published.set('/agents/bot/did.json', JSON.parse(await readFile(join(out, 'did.json'), 'utf8')));
     published.set('/agents/bot/card.json', JSON.parse(await readFile(join(out, 'card.json'), 'utf8')));
-    await run('activate', '--token', 'enroll:t', '--out', out, '--api-url', origin);
+    const result = await activateAgent({ apiUrl: origin, enrollmentToken: 'enroll:t', outDir: out });
     expect(requests.some((request) => request.path.endsWith('/activate'))).toBe(true);
-    expect(stdout.join('\n')).toMatch(/Agent active/);
-    expect(stdout.join('\n')).toMatch(/card\.json now carries the attestations Helix issued; republish it/);
+    expect(result.status).toBe('active');
+    expect(result.cardUpdated).toBe(true);
     expect(JSON.parse(await readFile(join(out, 'card.json'), 'utf8')).capabilities).toEqual([{ name: 'orders:read', attestations: [{ vc: { id: 'att:cli' } }] }]);
   });
 
-  it('own hosting with --no-activate, and activate while still unpublished', async () => {
+  it('own hosting with --no-activate skips the check at init and points at the console', async () => {
     mode = { didHosting: 'own', did: `did:web:${host}:agents:bot` };
     await run('init', '--token', 'enroll:t', '--out', out, '--api-url', origin, '--no-activate', '--kid', 'key-1', '--env-var', 'HELIX_SIGNING_KEY');
-    await run('activate', '--token', 'enroll:t', '--out', out, '--api-url', origin);
-    expect(stdout.join('\n')).toMatch(/Not active yet/);
+    expect(requests.some((request) => request.path.endsWith('/activate'))).toBe(false);
+    expect(stdout.join('\n')).toMatch(/waiting for its documents on your domain/);
+    expect(stdout.join('\n')).toContain('"Check now"');
+  });
+
+  it('has no activate command', () => {
+    expect(createProgram().commands.map((command) => command.name())).not.toContain('activate');
+  });
+
+  it('own hosting, documents already served: init checks the domain, activates and says to republish the card', async () => {
+    mode = { didHosting: 'own', did: `did:web:${host}:agents:bot`, publishOnEnroll: true };
+    await run('init', '--token', 'enroll:t', '--out', out, '--api-url', origin, '--did', mode.did);
+    expect(requests.some((request) => request.path.endsWith('/activate'))).toBe(true);
+    const printed = stdout.join('\n');
+    expect(printed).toMatch(/Agent enrolled and active/);
+    expect(printed).toMatch(/card\.json now carries the attestations Helix issued; republish it/);
+    expect(printed).not.toMatch(/Check now/);
   });
 });
 
@@ -193,5 +219,15 @@ describe('helix CLI custody, the other branches', () => {
     mode = { didHosting: 'helix', did: `did:web:${host}:acme:bot`, vcId: true };
     await runCustodyTake({ did: mode.did, out, apiUrl: origin });
     expect(stdout.join('\n')).toMatch(/not reissued \(story C-E\)/);
+  });
+});
+
+describe('helix agent onboard', () => {
+  it('sends the token and the trimmed domains, and prints the DID and credential', async () => {
+    await run('agent', 'onboard', '--token', 'enroll:t', '--api-url', origin, '--domains', 'a.example, ,b.example');
+    expect(JSON.parse(requests.find((request) => request.path === '/v1/onboard')!.body)).toEqual({ enrollmentToken: 'enroll:t', domains: ['a.example', 'b.example'] });
+    expect(stdout.join('\n')).toMatch(/VC id: vc:onboard/);
+    await run('agent', 'onboard', '--token', 'enroll:t', '--api-url', origin);
+    expect(JSON.parse(requests.filter((request) => request.path === '/v1/onboard')[1]!.body).domains).toEqual([]);
   });
 });

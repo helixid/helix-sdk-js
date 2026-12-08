@@ -2,7 +2,7 @@ import { Command } from 'commander';
 import { runAgentOnboard } from './commands/agent.js';
 import { runDidCreate } from './commands/did.js';
 import { runIssuerInit } from './commands/issuer.js';
-import { runActivate, runCustodyTake, runInit } from './commands/init.js';
+import { runCustodyTake, runInit } from './commands/init.js';
 import { runRevoke } from './commands/revoke.js';
 import { runStatusListCreate } from './commands/status-list.js';
 import { runVcIssue } from './commands/vc.js';
@@ -168,15 +168,6 @@ export function createProgram(): Command {
         activate: options.activate,
         envVar: options.envVar,
       });
-    });
-  program
-    .command('activate')
-    .description('Own hosting: check the published documents resolve from your domain, then activate the agent')
-    .requiredOption('--token <token>', 'The enrollment token helix init used')
-    .requiredOption('--out <dir>', 'The directory helix init wrote')
-    .option('--api-url <url>', 'Helix API base URL', apiUrlDefault)
-    .action(async (options) => {
-      await runActivate({ token: options.token, out: options.out, apiUrl: options.apiUrl });
     });
   const custodyCmd = program.command('custody').description('Custody commands');
   custodyCmd
