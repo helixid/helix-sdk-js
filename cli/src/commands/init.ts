@@ -4,7 +4,7 @@
 // You may obtain a copy of the License at
 //    http://www.apache.org/licenses/LICENSE-2.0
 
-import { HelixCustodyClient, activateAgent, changeToSelfCustody, helixInit, type HelixInitResult } from '@helixid/sdk-js';
+import { HelixCustodyClient, changeToSelfCustody, helixInit, type HelixInitResult } from '@helixid/sdk-js';
 import { success, warn } from '../lib/output.js';
 
 export interface InitOptions {
@@ -83,26 +83,8 @@ export async function runInit(options: InitOptions): Promise<HelixInitResult> {
     console.log(`  ${result.files.card}  ->  ${result.cardUrl}`);
     if (result.resolution && !result.resolution.ok) console.log(`  (not resolving yet: ${result.resolution.reason})`);
     console.log('Helix activates the agent once both resolve: it checks in the background, and in the console when the agent is open.');
-    console.log(`To check now: helix activate --token <token> --out ${options.out}`);
+    console.log('To check now: open the agent in the console and choose "Check now".');
   }
-  return result;
-}
-
-export interface ActivateCommandOptions {
-  token: string;
-  out: string;
-  apiUrl: string;
-}
-
-/** `helix activate`: once the documents are published on the owner's domain. */
-export async function runActivate(options: ActivateCommandOptions): Promise<HelixInitResult> {
-  const result = await activateAgent({ apiUrl: options.apiUrl, enrollmentToken: options.token, outDir: options.out });
-  if (result.status === 'active') {
-    success(`Agent active: ${result.did}`);
-  } else {
-    warn(`Not active yet: ${result.resolution?.reason ?? 'the documents do not resolve from your domain'}`);
-  }
-  republishNotice(result);
   return result;
 }
 
