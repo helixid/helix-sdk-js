@@ -137,6 +137,55 @@ withdraws it, the user is asked again. Pass `waitForUser: false` to get
 `{ status: 'authorization_required', authorizationUrl }` back at once; the
 next call picks the grant up after the user approved.
 
+## Connect GitHub
+
+An agent can get a user's GitHub token through Helix, for the repositories
+the user allowed.
+
+**What you need.** Only an agent. You don't need a service of your own, a
+service API key or a request-proof gate. The agent's base visa must carry
+`github:repo:read`, `github:repo:write` or both:
+
+- `repo:read:owner/repo` is covered by either one.
+- `repo:write:owner/repo` needs `github:repo:write`.
+
+The hosted connector is `github-app` (Helix's GitHub App). It is the only
+connector the hosted service runs.
+
+**Environment.** `HELIX_AGENT_DID` and `HELIX_API_KEY` (Helix holds the
+agent's key), both from the console.
+
+```ts
+import { HelixCustodialSigner, kyaos } from '@helixid/sdk-js';
+
+// Reads HELIX_AGENT_DID and HELIX_API_KEY.
+const signer = new HelixCustodialSigner();
+const connections = kyaos.connections.createConnectionsClient({ helixUrl: 'https://api.helixid.dev', signer });
+const userRef = 'user-42'; // your own id for the user
+const scope = kyaos.connections.repoScope('read', 'octo-org/website');
+
+// 1. Ask. Helix answers with a link for the user.
+const { connection, authorizationUrl } = await connections.connect({ connector: 'github-app', scopes: [scope], userRef });
+console.log(`Open ${authorizationUrl} to connect your GitHub`);
+
+// 2. Wait while the user approves, signs in at GitHub and installs Helix's GitHub App on the repository.
+await connections.waitUntilActive(connection.id);
+
+// 3. Get a token each time you need one. Don't store it.
+const { accessToken } = await connections.getToken({ connector: 'github-app', userRef }, { scope: [scope] });
+
+// 4. Use it. GitHub refuses anything outside octo-org/website, read only.
+const readme = await fetch('https://api.github.com/repos/octo-org/website/readme', {
+  headers: { authorization: `Bearer ${accessToken}`, accept: 'application/vnd.github.raw' },
+});
+```
+
+**Chat agents.** `kyaos.connections.tools(connections, { userRef })` gives
+two ready-made tools for the agent's model: `list_connections` and
+`disconnect_connection`. With them, a user can say "disconnect my GitHub".
+
+More in [Connections](https://docs.helixid.dev/concepts/connections).
+
 ## Architecture
 
 Follows the **SDK-API-only** design:

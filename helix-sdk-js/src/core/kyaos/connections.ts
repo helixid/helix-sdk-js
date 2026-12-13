@@ -13,7 +13,7 @@
  * const { connection, authorizationUrl } = await connections.connect({ connector: 'github', scopes: ['repo'], userRef: 'user-42' });
  * // show authorizationUrl to the user; they approve on Helix, then sign in at GitHub
  * await connections.waitUntilActive(connection.id);
- * const { accessToken } = await connections.getToken({ connection: connection.id }, { resource: 'https://api.github.com' });
+ * const { accessToken } = await connections.getToken({ connection: connection.id });
  * // later, when the user asks: what is linked, and unlink it
  * await connections.list('user-42');
  * await connections.disconnect({ connector: 'github', userRef: 'user-42' });
@@ -108,7 +108,15 @@ export interface ConnectResult {
 export type TokenTarget = { connection: string } | { connector: string; userRef: string; label?: string };
 
 export interface TokenOptions {
-  /** The API the token is for. Defaults to the connector's (`https://api.github.com` for `github`). */
+  /**
+   * The API the token is for. Given, it is signed into the request and sent,
+   * and Helix refuses it unless it is exactly the connection's connector's.
+   * Left out with a `{ connector, userRef }` target, the connector's entry in
+   * `CONNECTOR_RESOURCES` is used (`https://api.github.com` for `github` and
+   * `github-app`); a connector not listed there throws
+   * `connection_resource_required`. Left out with a `{ connection }` target,
+   * none is sent and Helix uses the connection's connector's own.
+   */
   resource?: string;
   /** Narrow to some of the connection's scopes. */
   scope?: readonly string[];
@@ -147,7 +155,7 @@ export const ConnectionReasons = {
   TIMEOUT: 'connection_timeout',
   /** Helix could not be reached. */
   UNREACHABLE: 'connection_unreachable',
-  /** A token target names a connector with no known resource and none was given. */
+  /** A `{ connector, userRef }` token target names a connector with no known resource and none was given. */
   RESOURCE_REQUIRED: 'connection_resource_required',
 } as const;
 export type ConnectionReason = (typeof ConnectionReasons)[keyof typeof ConnectionReasons];
@@ -284,21 +292,26 @@ export function createConnectionsClient(options: ConnectionsClientOptions): Conn
     },
 
     async getToken(target, tokenOptions = {}) {
+      // By connection id with no resource named, none is sent: Helix knows the connection's connector and uses its resource.
       const resource = tokenOptions.resource ?? ('connector' in target ? CONNECTOR_RESOURCES[target.connector] : undefined);
-      if (!resource) throw new ConnectionFlowError(ConnectionReasons.RESOURCE_REQUIRED, 'Name the resource the token is for', 400);
+      if (!resource && 'connector' in target) throw new ConnectionFlowError(ConnectionReasons.RESOURCE_REQUIRED, 'Name the resource the token is for', 400);
       const claims: Record<string, unknown> =
         'connection' in target
           ? { connection: target.connection }
           : { connector: target.connector, userRef: target.userRef, ...(target.label === undefined ? {} : { label: target.label }) };
       // The resource is signed too, so a captured request cannot be spent on another API.
-      const subjectToken = await sign({ ...claims, resource, ...(tokenOptions.grant === undefined ? {} : { grant: tokenOptions.grant }) }, TOKEN_EXCHANGE_TYP, `${base}/v1/token`);
+      const subjectToken = await sign(
+        { ...claims, ...(resource ? { resource } : {}), ...(tokenOptions.grant === undefined ? {} : { grant: tokenOptions.grant }) },
+        TOKEN_EXCHANGE_TYP,
+        `${base}/v1/token`,
+      );
       const form = new URLSearchParams({
         grant_type: TOKEN_EXCHANGE_GRANT_TYPE,
         subject_token: subjectToken,
         subject_token_type: SIGNED_REQUEST_TOKEN_TYPE,
         requested_token_type: ACCESS_TOKEN_TYPE,
-        resource,
       });
+      if (resource) form.set('resource', resource);
       if (tokenOptions.scope && tokenOptions.scope.length > 0) form.set('scope', tokenOptions.scope.join(' '));
       const body = (await call(`${base}/v1/token`, {
         method: 'POST',

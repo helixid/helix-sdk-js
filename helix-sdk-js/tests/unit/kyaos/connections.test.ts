@@ -133,10 +133,20 @@ describe('kyaos.connections', () => {
     expect(secondClaims).not.toHaveProperty('grant');
   });
 
-  it('getToken needs a resource for a connection id or an unknown connector', async () => {
+  it('getToken by connection id with no resource sends none, so Helix uses the connection\'s connector\'s', async () => {
+    const { stand, connections: c } = client([{ body: { access_token: 'gho_1', scope: 'repo' } }]);
+    expect(await c.getToken({ connection: 'conn_1' })).toEqual({ accessToken: 'gho_1', tokenType: 'Bearer', expiresIn: null, scopes: ['repo'] });
+    const form = Object.fromEntries(new URLSearchParams(stand.calls[0]!.body));
+    expect(form).not.toHaveProperty('resource');
+    expect(form).toMatchObject({ grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange', requested_token_type: 'urn:ietf:params:oauth:token-type:access_token' });
+    const { claims } = await signed(form['subject_token']);
+    expect(claims).toMatchObject({ connection: 'conn_1', aud: `${HELIX}/v1/token` });
+    expect(claims).not.toHaveProperty('resource');
+  });
+
+  it('getToken needs a resource for a connector it does not know', async () => {
     const { stand, connections: c } = client([]);
-    await expect(c.getToken({ connection: 'conn_1' })).rejects.toMatchObject({ name: 'ConnectionFlowError', reason: 'connection_resource_required' });
-    await expect(c.getToken({ connector: 'slack', userRef: 'u' })).rejects.toMatchObject({ reason: 'connection_resource_required' });
+    await expect(c.getToken({ connector: 'slack', userRef: 'u' })).rejects.toMatchObject({ name: 'ConnectionFlowError', reason: 'connection_resource_required' });
     const byUser = client([{ body: { access_token: 't' } }]);
     await byUser.connections.getToken({ connector: 'github', userRef: 'u' });
     expect((await signed(Object.fromEntries(new URLSearchParams(byUser.stand.calls[0]!.body))['subject_token'])).claims).not.toHaveProperty('label');
