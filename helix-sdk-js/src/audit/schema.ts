@@ -21,6 +21,7 @@
 
 import { z } from 'zod';
 import { HelixError } from '../core/HelixError.js';
+import { documentTooLargeMessage, isDocumentTooLarge } from '../core/document-limits.js';
 import {
   AUDIT_EVENT_SCHEMA,
   AUDIT_EVENT_TYPES,
@@ -244,6 +245,8 @@ export const auditProducerEventSchema = z
 export function validateAuditEvent(
   value: unknown,
 ): { ok: true; event: AuditProducerEvent } | { ok: false; issues: Array<{ path: string; message: string }> } {
+  // Bounded before the schema runs: an oversized event is refused for its size alone.
+  if (isDocumentTooLarge(value)) return { ok: false, issues: [{ path: '', message: documentTooLargeMessage('the event') }] };
   const result = auditProducerEventSchema.safeParse(value);
   if (result.success) return { ok: true, event: result.data as AuditProducerEvent };
   return {

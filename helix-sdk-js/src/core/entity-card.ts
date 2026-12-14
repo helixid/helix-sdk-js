@@ -36,6 +36,7 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { HelixError } from './HelixError.js';
+import { documentTooLargeMessage, isDocumentTooLarge } from './document-limits.js';
 
 // ── Errors ──────────────────────────────────────────────────────────────────
 
@@ -262,6 +263,8 @@ function checkStatusEntry(value: unknown, path: string, issues: string[]): void 
 
 /** The issues `value` has against the strict card schema (empty: it is a card). */
 export function validateEntityCard(value: unknown): string[] {
+  // Bounded before any member is read: an oversized card is refused for its size alone.
+  if (isDocumentTooLarge(value)) return [`: ${documentTooLargeMessage('the card')}`];
   const issues: string[] = [];
   const card = strictObject(value, '', [...CARD_MEMBERS], issues);
   if (!card) return issues;

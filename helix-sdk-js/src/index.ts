@@ -90,6 +90,7 @@ export { hashCanonicalPayload, base58btcEncode, base58btcDecode, toCanonicalJson
 // BitstringStatusList bit read is a pure local computation once the status
 // list credential itself has been fetched -- also needed for self-verification.
 export { getBit, buildStatusListCredential, createStatusList, type StatusListCredential } from './core/status-list-schema.js';
+export { DEFAULT_MAX_DOCUMENT_BYTES, setMaxDocumentBytes, getMaxDocumentBytes, isDocumentTooLarge } from './core/document-limits.js';
 
 // KYA-OS auditability (story A-1, AAP-1 Recorded): typed producer events,
 // the trail that emits them, references, digests and the evidence vault. The

@@ -82,7 +82,7 @@ const HANDSHAKE_INPUT = {
   agentDid: z.string().optional(),
   clientInfo: z.object({ name: z.string() }).passthrough().optional(),
   clientProtocolVersion: z.string().optional(),
-  clientCapabilities: z.record(z.unknown()).optional(),
+  clientCapabilities: z.record(z.string(), z.unknown()).optional(),
 };
 
 /**
