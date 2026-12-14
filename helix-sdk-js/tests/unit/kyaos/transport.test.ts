@@ -183,7 +183,7 @@ describe('helixTransport', () => {
     const state: { approved?: unknown } = {};
     const { fetch, seen } = service({ approved: () => state.approved });
     const prompts: unknown[] = [];
-    const transport = helixTransport(`${ORIGIN}/mcp`, { signer: agent, resolveDid, fetch, grants: new consent.ConsentGrants(), user: 'ada', onAuthorizationRequired: (prompt) => void prompts.push(prompt) });
+    const transport = helixTransport(`${ORIGIN}/mcp`, { signer: agent, resolveDid, fetch, grants: new consent.ConsentGrants(), appUserId: 'ada', onAuthorizationRequired: (prompt) => void prompts.push(prompt) });
     const [first] = await exchange(transport, call(1, 'refund_order'));
     expect(first).toEqual({ jsonrpc: '2.0', id: 1, result: authorizationRequiredResult({ authorizationUrl: `${HELIX}/consent/req-1`, scopes: ['orders:refund'], expiresAt: expect.any(Number) as never, message: 'refund_order needs the user' }) });
     expect((first!.result as { content: Array<{ text: string }> }).content[0]!.text).toBe(`The user must allow orders:refund first. Ask them to open ${HELIX}/consent/req-1, approve, and then ask again.`);
@@ -193,6 +193,15 @@ describe('helixTransport', () => {
     expect(second).toMatchObject({ id: 2, result: { content: [{ text: 'refund_order done' }] } });
     const carried = seen.filter((entry) => entry.body?.method === 'tools/call').at(-1)!.body!.params as { _meta: Record<string, unknown> };
     expect((carried._meta[DELEGATION_CHAIN_META_KEY] as Array<{ id: string }>)[0]!.id).toBe('urn:zcap:grant-1');
+  });
+
+  it('takes the user as appUserId or `user`, its earlier name, and refuses the two naming different people', async () => {
+    const { fetch } = service();
+    const earlier = helixTransport(`${ORIGIN}/mcp`, { signer: agent, resolveDid, fetch, grants: new consent.ConsentGrants(), user: 'ada' });
+    expect((await exchange(earlier, call(1, 'refund_order')))[0]).toMatchObject({ id: 1, result: { structuredContent: { authorizationUrl: `${HELIX}/consent/req-1` } } });
+    const both = helixTransport(`${ORIGIN}/mcp`, { signer: agent, resolveDid, fetch, grants: new consent.ConsentGrants(), appUserId: 'ada', user: 'grace' });
+    both.onerror = () => undefined;
+    expect((await exchange(both, call(2, 'refund_order')))[0]).toMatchObject({ id: 2, error: { message: expect.stringMatching(/appUserId and forUser \(its earlier name\) differ/) } });
   });
 
   it('hands the service\'s own errors on as they came, and HTTP refusals as transport errors', async () => {

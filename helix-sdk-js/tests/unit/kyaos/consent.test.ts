@@ -766,4 +766,47 @@ describe('consent that starts at the service: the agent side', () => {
     await expect(consent.findFiledConsentGrants({ helixUrl: HELIX, signer: agentSigner, serviceDid: SERVICE, fetch } as unknown as Parameters<typeof consent.findFiledConsentGrants>[0])).rejects.toMatchObject({ reason: 'for_user_required' });
     expect(calls).toEqual([]);
   });
+  it('appUserId is the name for the person: grants are filed and found under it (sent as forUser, which every Helix reads)', async () => {
+    const grant = await hop();
+    const service = shop(new Set([grant.id]));
+    const filedFor = new Map<string, unknown[]>([['u_42', [grant]]]);
+    const { fetch, calls } = helix({
+      [`POST ${HELIX}/v1/consent/grants`]: (body) => ({ status: 200, body: { grants: filedFor.get(claimsOf(body!['request'] as string)['forUser'] as string) ?? [] } }),
+      [`POST ${HELIX}/v1/consent/challenges`]: () => ({ status: 404, body: {} }),
+    });
+    expect(await consent.callWithConsent(CALL, { ...base, send: service.send, fetch, grants: new consent.ConsentGrants(), appUserId: 'u_42' })).toMatchObject({ status: 'ok', grant: { id: grant.id } });
+    expect(claimsOf(calls.find((call) => call.url.endsWith('/v1/consent/grants'))!.request!)).toMatchObject({ forUser: 'u_42' });
+    expect((await consent.findFiledConsentGrants({ helixUrl: HELIX, signer: agentSigner, serviceDid: SERVICE, appUserId: 'u_42', fetch })).map((g) => g.id)).toEqual([grant.id]);
+    expect(await consent.findChallengeConsent({ signer: agentSigner, serviceDid: SERVICE, helixConsent: CONSENT, appUserId: 'u_42', fetch })).toBeUndefined();
+    expect(claimsOf(calls.at(-1)!.request!)).toMatchObject({ forUser: 'u_42', challengeRef: REF });
+    // The same value under the old name too is fine.
+    expect(await consent.callWithConsent(CALL, { ...base, send: service.send, fetch, grants: new consent.ConsentGrants(), appUserId: 'u_42', forUser: 'u_42', user: 'u_42' })).toMatchObject({ status: 'ok' });
+  });
+
+  it('refuses appUserId and an earlier name of it naming different people, before anything is sent', async () => {
+    const service = shop(new Set());
+    const { fetch, calls } = helix({});
+    for (const names of [{ appUserId: 'a', forUser: 'b' }, { appUserId: 'a', user: 'b' }, { forUser: 'a', user: 'b' }]) {
+      await expect(consent.callWithConsent(CALL, { ...base, ...names, send: service.send, fetch, grants: new consent.ConsentGrants() })).rejects.toMatchObject({
+        name: 'ConsentFlowError',
+        reason: consent.ConsentReasons.APP_USER_ID_CONFLICT,
+        httpStatus: 400,
+      });
+    }
+    await expect(consent.findChallengeConsent({ signer: agentSigner, serviceDid: SERVICE, helixConsent: CONSENT, appUserId: 'a', forUser: 'b', fetch })).rejects.toMatchObject({ reason: 'app_user_id_conflict' });
+    await expect(consent.findFiledConsentGrants({ helixUrl: HELIX, signer: agentSigner, serviceDid: SERVICE, appUserId: 'a', forUser: 'b', fetch })).rejects.toMatchObject({ reason: 'app_user_id_conflict' });
+    expect(service.sent).toHaveLength(0);
+    expect(calls).toEqual([]);
+  });
+
+  it("carries Helix's fix link (error.fixUrl) on a consent refusal", async () => {
+    const fixUrl = 'https://app.helixid.dev/account/verify-email';
+    const { fetch } = helix({ [`POST ${HELIX}/v1/consent/grants`]: () => ({ status: 403, body: { error: { code: 'EMAIL_NOT_VERIFIED', message: 'Verify your email', fixUrl } } }) });
+    const error = await consent.findFiledConsentGrants({ helixUrl: HELIX, signer: agentSigner, serviceDid: SERVICE, appUserId: 'ada', fetch }).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ reason: 'consent_lookup_refused', helixCode: 'EMAIL_NOT_VERIFIED', fixUrl, details: { fixUrl } });
+    const { fetch: plain } = helix({ [`POST ${HELIX}/v1/consent/grants`]: () => ({ status: 403, body: { error: { code: 'X', fixUrl: '' } } }) });
+    const without = (await consent.findFiledConsentGrants({ helixUrl: HELIX, signer: agentSigner, serviceDid: SERVICE, appUserId: 'ada', fetch: plain }).catch((caught: unknown) => caught)) as ConsentFlowError;
+    expect(without.fixUrl).toBeUndefined();
+    expect(without.details).not.toHaveProperty('fixUrl');
+  });
 });

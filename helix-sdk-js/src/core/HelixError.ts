@@ -454,11 +454,14 @@ export class ConsentFlowError extends HelixError {
   public readonly reason: string;
   /** The error code Helix answered with (`CONSENT_GRANT_SCOPE_NOT_ALLOWED`, say), when it answered with one. */
   public readonly helixCode: string | undefined;
-  constructor(reason: string, message = 'consent flow failed', status = 400, helixCode?: string) {
-    super('CONSENT_FLOW_FAILED', message, status, { reason, ...(helixCode === undefined ? {} : { helixCode }) });
+  /** The console page where the refusal is fixed (`error.fixUrl`), when Helix sent one. */
+  public readonly fixUrl: string | undefined;
+  constructor(reason: string, message = 'consent flow failed', status = 400, helixCode?: string, fixUrl?: string) {
+    super('CONSENT_FLOW_FAILED', message, status, { reason, ...(helixCode === undefined ? {} : { helixCode }), ...(fixUrl === undefined ? {} : { fixUrl }) });
     this.name = 'ConsentFlowError';
     this.reason = reason;
     this.helixCode = helixCode;
+    this.fixUrl = fixUrl;
   }
 }
 

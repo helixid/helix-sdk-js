@@ -72,9 +72,11 @@ export interface HelixTransportOptions {
   /** The service's DID, when known already; default read from the service's `/.well-known/mcp`. */
   serviceDid?: string | undefined;
   /**
-   * The app's own label for the user the agent acts for: the grant is filed and found under it. Calls the service
+   * Your app's own id for the user the agent acts for: the grant is filed and found under it. Calls the service
    * accepts without consent need none; once it asks for user consent, a call without one fails (`for_user_required`).
    */
+  appUserId?: string | undefined;
+  /** @deprecated Use `appUserId` (this is its earlier name). Given with `appUserId`, they must be the same. */
   user?: string | undefined;
   /** Where grants are kept; default one store per Signer. */
   grants?: ConsentGrants | undefined;
@@ -303,6 +305,7 @@ export class HelixTransport {
         waitForUser: false,
         fetch: this.#consentFetch(),
         ...(this.#options.grants === undefined ? {} : { grants: this.#options.grants }),
+        ...(this.#options.appUserId === undefined ? {} : { appUserId: this.#options.appUserId }),
         ...(this.#options.user === undefined ? {} : { user: this.#options.user }),
         ...(this.#options.onAuthorizationRequired === undefined ? {} : { onAuthorizationRequired: this.#options.onAuthorizationRequired }),
         ...(this.#options.clock === undefined ? {} : { clock: this.#options.clock }),

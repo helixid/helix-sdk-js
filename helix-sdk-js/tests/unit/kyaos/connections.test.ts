@@ -18,8 +18,9 @@ const NOW = Date.parse('2026-11-28T10:00:00.000Z');
 const connection = (overrides: Partial<connections.Connection> = {}): connections.Connection => ({
   id: 'conn_1',
   agentDid: 'did:web:helix.test:agents:a',
-  connector: 'github',
+  connector: 'github-app',
   label: 'default',
+  appUserId: 'user-42',
   userRef: 'user-42',
   status: 'active',
   scopes: ['repo'],
@@ -72,18 +73,18 @@ function client(replies: Parameters<typeof helix>[0], extra: Partial<connections
 
 describe('kyaos.connections', () => {
   it('connect signs a connection request to /v1/connections and returns the consent link', async () => {
-    const answer = { connection: connection({ status: 'pending', account: null }), authorizationUrl: `${HELIX}/v1/connections/conn_1/consent?t=x`, expiresAt: 'later' };
+    const answer = { outcome: 'link_created' as const, connection: connection({ status: 'pending', account: null }), authorizationUrl: `${HELIX}/v1/connections/conn_1/consent?t=x`, expiresAt: 'later' };
     const { stand, connections: c } = client([{ status: 201, body: answer }]);
-    expect(await c.connect({ connector: 'github', scopes: ['repo', 'read:user'], userRef: 'user-42', label: 'work' })).toEqual(answer);
+    expect(await c.connect({ connector: 'github-app', scopes: ['repo', 'read:user'], appUserId: 'user-42', label: 'work' })).toEqual(answer);
     const call = stand.calls[0]!;
     expect(call).toMatchObject({ url: `${HELIX}/v1/connections`, method: 'POST', headers: { 'content-type': 'application/json' } });
     const { typ, claims } = await signed(JSON.parse(call.body!).request);
     expect(typ).toBe('helix-connection-request+jwt');
-    expect(claims).toMatchObject({ iss: signer.did, aud: `${HELIX}/v1/connections`, iat: NOW / 1000, connector: 'github', scopes: ['repo', 'read:user'], userRef: 'user-42', label: 'work' });
+    expect(claims).toMatchObject({ iss: signer.did, aud: `${HELIX}/v1/connections`, iat: NOW / 1000, connector: 'github-app', scopes: ['repo', 'read:user'], appUserId: 'user-42', label: 'work' });
     expect(claims['jti']).toMatch(/^urn:uuid:/);
 
     const second = client([{ status: 201, body: answer }]);
-    await second.connections.connect({ connector: 'github', scopes: ['repo'], userRef: 'u' });
+    await second.connections.connect({ connector: 'github-app', scopes: ['repo'], appUserId: 'u' });
     expect((await signed(JSON.parse(second.stand.calls[0]!.body!).request)).claims).not.toHaveProperty('label');
   });
 
@@ -125,11 +126,11 @@ describe('kyaos.connections', () => {
     });
 
     // By user and connector: GitHub's resource is the default; no scope means the whole connection.
-    expect(await c.getToken({ connector: 'github', userRef: 'user-42', label: 'work' })).toEqual({ accessToken: 'gho_2', tokenType: 'Bearer', expiresIn: null, scopes: [] });
+    expect(await c.getToken({ connector: 'github-app', appUserId: 'user-42', label: 'work' })).toEqual({ accessToken: 'gho_2', tokenType: 'Bearer', expiresIn: null, scopes: [] });
     const second = Object.fromEntries(new URLSearchParams(stand.calls[1]!.body));
     expect(second).not.toHaveProperty('scope');
     const secondClaims = (await signed(second['subject_token'])).claims;
-    expect(secondClaims).toMatchObject({ connector: 'github', userRef: 'user-42', label: 'work', resource: 'https://api.github.com' });
+    expect(secondClaims).toMatchObject({ connector: 'github-app', appUserId: 'user-42', label: 'work', resource: 'https://api.github.com' });
     expect(secondClaims).not.toHaveProperty('grant');
   });
 
@@ -144,11 +145,13 @@ describe('kyaos.connections', () => {
     expect(claims).not.toHaveProperty('resource');
   });
 
-  it('getToken needs a resource for a connector it does not know', async () => {
+  it('getToken needs a resource for a connector it does not know, the old `github` binding included', async () => {
     const { stand, connections: c } = client([]);
-    await expect(c.getToken({ connector: 'slack', userRef: 'u' })).rejects.toMatchObject({ name: 'ConnectionFlowError', reason: 'connection_resource_required' });
+    await expect(c.getToken({ connector: 'slack', appUserId: 'u' })).rejects.toMatchObject({ name: 'ConnectionFlowError', reason: 'connection_resource_required' });
+    await expect(c.getToken({ connector: 'github', appUserId: 'u' })).rejects.toMatchObject({ reason: 'connection_resource_required' });
+    expect(connections.CONNECTOR_RESOURCES).toEqual({ 'github-app': 'https://api.github.com' });
     const byUser = client([{ body: { access_token: 't' } }]);
-    await byUser.connections.getToken({ connector: 'github', userRef: 'u' });
+    await byUser.connections.getToken({ connector: 'github-app', appUserId: 'u' });
     expect((await signed(Object.fromEntries(new URLSearchParams(byUser.stand.calls[0]!.body))['subject_token'])).claims).not.toHaveProperty('label');
     expect(stand.calls).toHaveLength(0);
   });
@@ -167,7 +170,7 @@ describe('kyaos.connections', () => {
       message: 'The connection is revoked',
       httpStatus: 403,
     });
-    await expect(c.connect({ connector: 'github', scopes: ['admin:org'], userRef: 'u' })).rejects.toMatchObject({ helixCode: 'invalid_scope', message: 'GitHub does not allow: admin:org' });
+    await expect(c.connect({ connector: 'github-app', scopes: ['admin:org'], appUserId: 'u' })).rejects.toMatchObject({ helixCode: 'invalid_scope', message: 'GitHub does not allow: admin:org' });
     await expect(c.status('conn_1')).rejects.toMatchObject({ reason: 'connection_refused', helixCode: undefined, message: 'Helix answered HTTP 502' });
     await expect(c.status('conn_1')).rejects.toMatchObject({ reason: 'connection_unreachable', httpStatus: 503, message: 'Helix could not be reached: ECONNREFUSED' });
     await expect(c.status('conn_1')).rejects.toMatchObject({ reason: 'connection_unreachable', message: 'Helix could not be reached: boom' });
@@ -221,7 +224,7 @@ describe('kyaos.connections', () => {
     expect(stand.calls[0]).toMatchObject({ method: 'GET', url: `${HELIX}/v1/connections` });
     const first = await signed(stand.calls[0]!.headers[connections.SIGNED_REQUEST_HEADER]);
     expect(first.typ).toBe(connections.CONNECTION_READ_TYP);
-    expect(first.claims).toMatchObject({ userRef: 'user-42', aud: `${HELIX}/v1/connections` });
+    expect(first.claims).toMatchObject({ appUserId: 'user-42', aud: `${HELIX}/v1/connections` });
     expect(first.claims).not.toHaveProperty('connector');
     expect((await signed(stand.calls[1]!.headers[connections.SIGNED_REQUEST_HEADER])).claims).toMatchObject({ connector: 'github-app' });
   });
@@ -231,12 +234,12 @@ describe('kyaos.connections', () => {
     const { stand, connections: c } = client([{ body: revoked }, { body: revoked }, { body: revoked }]);
     expect(await c.disconnect({ connection: 'conn_1' })).toEqual(revoked);
     expect(stand.calls[0]).toMatchObject({ method: 'DELETE', url: `${HELIX}/v1/connections/conn_1` });
-    await c.disconnect({ connector: 'github', userRef: 'user-42' });
-    await c.disconnect({ connector: 'github', userRef: 'user-42', label: 'work' });
+    await c.disconnect({ connector: 'github-app', appUserId: 'user-42' });
+    await c.disconnect({ connector: 'github-app', appUserId: 'user-42', label: 'work' });
     expect(stand.calls[1]).toMatchObject({ method: 'DELETE', url: `${HELIX}/v1/connections` });
     const plain = await signed(stand.calls[1]!.headers[connections.SIGNED_REQUEST_HEADER]);
     expect(plain.typ).toBe(connections.CONNECTION_REVOCATION_TYP);
-    expect(plain.claims).toMatchObject({ connector: 'github', userRef: 'user-42', aud: `${HELIX}/v1/connections` });
+    expect(plain.claims).toMatchObject({ connector: 'github-app', appUserId: 'user-42', aud: `${HELIX}/v1/connections` });
     expect(plain.claims).not.toHaveProperty('label');
     expect((await signed(stand.calls[2]!.headers[connections.SIGNED_REQUEST_HEADER])).claims).toMatchObject({ label: 'work' });
   });
@@ -247,7 +250,7 @@ describe('kyaos.connections', () => {
     expect(() => connections.repoScope('read', 'not-a-repo')).toThrow('Not an owner/repo name: not-a-repo');
     expect(connections.CONNECTOR_RESOURCES['github-app']).toBe('https://api.github.com');
     const { stand, connections: c } = client([{ body: { access_token: 'ghs_1', expires_in: 3600, scope: 'repo:read:o/r' } }]);
-    await c.getToken({ connector: 'github-app', userRef: 'u' }, { scope: ['repo:read:o/r'] });
+    await c.getToken({ connector: 'github-app', appUserId: 'u' }, { scope: ['repo:read:o/r'] });
     expect(new URLSearchParams(stand.calls[0]!.body).get('resource')).toBe('https://api.github.com');
   });
 
@@ -267,7 +270,7 @@ describe('kyaos.connections', () => {
       { status: 404, body: { error: { code: 'connection_not_found', message: 'No active connection matches' } } },
       { throws: new Error('offline') },
     ]);
-    const [list, disconnect] = connections.tools(c, { userRef: 'user-42' });
+    const [list, disconnect] = connections.tools(c, { appUserId: 'user-42' });
     expect(disconnect!.inputSchema.required).toEqual([]);
     expect(list!.name).toBe('list_connections');
     expect(list!.inputSchema).toMatchObject({ type: 'object', required: [], additionalProperties: false });
@@ -276,33 +279,33 @@ describe('kyaos.connections', () => {
     expect(await list!.execute({})).toEqual({
       ok: true,
       connections: [
-        { connector: 'github', label: 'default', account: 'octocat', status: 'active', scopes: ['repo'] },
+        { connector: 'github-app', label: 'default', account: 'octocat', status: 'active', scopes: ['repo'] },
         { connector: 'github-app', label: 'work', account: null, status: 'pending', scopes: ['repo'] },
       ],
     });
-    expect(await list!.execute({ connector: ' github ' })).toEqual({ ok: true, connections: [] });
-    expect((await signed(stand.calls[1]!.headers[connections.SIGNED_REQUEST_HEADER])).claims).toMatchObject({ userRef: 'user-42', connector: 'github' });
+    expect(await list!.execute({ connector: ' github-app ' })).toEqual({ ok: true, connections: [] });
+    expect((await signed(stand.calls[1]!.headers[connections.SIGNED_REQUEST_HEADER])).claims).toMatchObject({ appUserId: 'user-42', connector: 'github-app' });
     expect(await list!.execute({})).toEqual({ ok: false, error: 'unavailable', message: 'down' });
 
-    expect(await disconnect!.execute({ connector: 'github', label: '' })).toEqual({
+    expect(await disconnect!.execute({ connector: 'github-app', label: '' })).toEqual({
       ok: true,
-      disconnected: [{ connector: 'github', label: 'default', account: '7', status: 'revoked', scopes: ['repo'] }],
+      disconnected: [{ connector: 'github-app', label: 'default', account: '7', status: 'revoked', scopes: ['repo'] }],
       upstreamRevoked: true,
     });
     expect((await signed(stand.calls[3]!.headers[connections.SIGNED_REQUEST_HEADER])).claims).not.toHaveProperty('label');
     // Several grants at that service: every one revoked, all reported.
-    expect(await disconnect!.execute({ connector: 'github' })).toMatchObject({
+    expect(await disconnect!.execute({ connector: 'github-app' })).toMatchObject({
       ok: true,
       disconnected: [{ scopes: ['repo'] }, { scopes: ['read:user'] }],
       upstreamRevoked: false,
     });
-    expect(await disconnect!.execute({ connector: 'github', label: 'work' })).toEqual({
+    expect(await disconnect!.execute({ connector: 'github-app', label: 'work' })).toEqual({
       ok: false,
       error: 'connection_not_found',
       message: 'No active connection matches',
     });
     // Helix unreachable: no Helix code, the SDK's reason.
-    expect(await disconnect!.execute({ connector: 'github' })).toMatchObject({ ok: false, error: 'connection_unreachable' });
+    expect(await disconnect!.execute({ connector: 'github-app' })).toMatchObject({ ok: false, error: 'connection_unreachable' });
   });
 
   it('disconnect_connection with no service named: the only connected account goes, several are listed back', async () => {
@@ -319,10 +322,10 @@ describe('kyaos.connections', () => {
       // Helix unreachable while listing.
       { status: 503, body: { error: { code: 'unavailable', message: 'down' } } },
     ]);
-    const [, disconnect] = connections.tools(c, { userRef: 'user-42' });
+    const [, disconnect] = connections.tools(c, { appUserId: 'user-42' });
 
     expect(await disconnect!.execute({})).toMatchObject({ ok: true, disconnected: [{ scopes: ['repo:write:o/r'] }, { scopes: ['repo:read:o/r'] }], upstreamRevoked: true });
-    expect((await signed(stand.calls[1]!.headers[connections.SIGNED_REQUEST_HEADER])).claims).toMatchObject({ userRef: 'user-42', connector: 'github-app', label: 'default' });
+    expect((await signed(stand.calls[1]!.headers[connections.SIGNED_REQUEST_HEADER])).claims).toMatchObject({ appUserId: 'user-42', connector: 'github-app', label: 'default' });
 
     expect(await disconnect!.execute({ connector: '  ' })).toEqual({
       ok: false,
@@ -344,8 +347,108 @@ describe('kyaos.connections', () => {
       list: async () => Promise.reject(new TypeError('bug')),
       disconnect: async () => Promise.reject(new TypeError('bug')),
     } as unknown as connections.ConnectionsClient;
-    const [list, disconnect] = connections.tools(broken, { userRef: 'u' });
+    const [list, disconnect] = connections.tools(broken, { appUserId: 'u' });
     await expect(list!.execute({})).rejects.toThrow('bug');
-    await expect(disconnect!.execute({ connector: 'github' })).rejects.toThrow('bug');
+    await expect(disconnect!.execute({ connector: 'github-app' })).rejects.toThrow('bug');
+  });
+  it('connect returns the outcome: a new link, the same link again, or already connected (no link)', async () => {
+    const link = `${HELIX}/v1/connections/conn_1/consent?t=x`;
+    const pending = connection({ status: 'pending', account: null });
+    const { stand, connections: c } = client([
+      { status: 201, body: { outcome: 'link_created', connection: pending, authorizationUrl: link, expiresAt: '2026-11-28T10:10:00.000Z' } },
+      { status: 200, body: { outcome: 'link_reused', connection: pending, authorizationUrl: link, expiresAt: '2026-11-28T10:10:00.000Z' } },
+      { status: 200, body: { outcome: 'already_connected', connection: connection() } },
+    ]);
+    const input = { connector: 'github-app', scopes: [connections.repoScope('read', 'acme/api')], appUserId: 'u_42' };
+    expect(await c.connect(input)).toMatchObject({ outcome: connections.ConnectOutcomes.LINK_CREATED, authorizationUrl: link });
+    expect(await c.connect(input)).toMatchObject({ outcome: connections.ConnectOutcomes.LINK_REUSED, authorizationUrl: link });
+    const already = await c.connect(input);
+    expect(already.outcome).toBe('already_connected');
+    expect(already.authorizationUrl).toBeUndefined();
+    expect(already.connection.status).toBe('active');
+    expect(stand.calls).toHaveLength(3);
+  });
+
+  it('connect signs the returnUrl when given, and leaves it out otherwise', async () => {
+    const answer = { outcome: 'link_created', connection: connection({ status: 'pending' }), authorizationUrl: 'x', expiresAt: 'y' };
+    const { stand, connections: c } = client([{ status: 201, body: answer }, { status: 201, body: answer }]);
+    await c.connect({ connector: 'github-app', scopes: ['repo:read:o/r'], appUserId: 'u', returnUrl: 'https://app.example/connected' });
+    expect((await signed(JSON.parse(stand.calls[0]!.body!).request)).claims).toMatchObject({ returnUrl: 'https://app.example/connected', appUserId: 'u' });
+    await c.connect({ connector: 'github-app', scopes: ['repo:read:o/r'], appUserId: 'u' });
+    expect((await signed(JSON.parse(stand.calls[1]!.body!).request)).claims).not.toHaveProperty('returnUrl');
+  });
+
+  it('userRef still works as the earlier name of appUserId; both with different values are refused before anything is sent', async () => {
+    const answer = { outcome: 'link_created', connection: connection({ status: 'pending' }), authorizationUrl: 'x', expiresAt: 'y' };
+    const revoked = { connection: connection({ status: 'revoked' }), upstreamRevoked: true };
+    const { stand, connections: c } = client([{ status: 201, body: answer }, { status: 201, body: answer }, { body: { access_token: 't' } }, { body: revoked }]);
+    await c.connect({ connector: 'github-app', scopes: ['repo:read:o/r'], userRef: 'u_42' });
+    expect((await signed(JSON.parse(stand.calls[0]!.body!).request)).claims).toMatchObject({ appUserId: 'u_42' });
+    expect((await signed(JSON.parse(stand.calls[0]!.body!).request)).claims).not.toHaveProperty('userRef');
+    // The same value under both names is fine.
+    await c.connect({ connector: 'github-app', scopes: ['repo:read:o/r'], appUserId: 'u_42', userRef: 'u_42' });
+    await c.getToken({ connector: 'github-app', userRef: 'u_42' });
+    expect((await signed(Object.fromEntries(new URLSearchParams(stand.calls[2]!.body))['subject_token'])).claims).toMatchObject({ appUserId: 'u_42' });
+    await c.disconnect({ connector: 'github-app', userRef: 'u_42' });
+    expect((await signed(stand.calls[3]!.headers[connections.SIGNED_REQUEST_HEADER])).claims).toMatchObject({ appUserId: 'u_42' });
+
+    const conflict = { reason: 'connection_refused', helixCode: 'invalid_request', httpStatus: 400, message: 'appUserId and userRef (its earlier name) differ: give appUserId only' };
+    await expect(c.connect({ connector: 'github-app', scopes: ['repo:read:o/r'], appUserId: 'a', userRef: 'b' })).rejects.toMatchObject(conflict);
+    await expect(c.getToken({ connector: 'github-app', appUserId: 'a', userRef: 'b' })).rejects.toMatchObject(conflict);
+    await expect(c.disconnect({ connector: 'github-app', appUserId: 'a', userRef: 'b' })).rejects.toMatchObject(conflict);
+    expect(() => connections.tools(c, { appUserId: 'a', userRef: 'b' })).toThrow(conflict.message);
+    // No user named at all.
+    await expect(c.connect({ connector: 'github-app', scopes: [] } as unknown as connections.ConnectInput)).rejects.toMatchObject({ helixCode: 'invalid_request', message: "Name the user with appUserId: your app's own id for the person" });
+    await expect(c.list('')).rejects.toMatchObject({ helixCode: 'invalid_request' });
+    expect(stand.calls).toHaveLength(4);
+  });
+
+  it('waitUntilActive takes the connect result: already connected returns at once, a link is polled', async () => {
+    const { stand, connections: c } = client([{ body: connection({ status: 'pending' }) }, { body: connection() }], { sleep: async () => undefined });
+    const active = connection();
+    expect(await c.waitUntilActive({ outcome: 'already_connected', connection: active })).toBe(active);
+    expect(stand.calls).toHaveLength(0);
+    const link: connections.ConnectResult = { outcome: 'link_reused', connection: connection({ id: 'conn_9', status: 'pending' }), authorizationUrl: 'x', expiresAt: 'y' };
+    expect(await c.waitUntilActive(link)).toMatchObject({ status: 'active' });
+    expect(stand.calls.map((call) => call.url)).toEqual([`${HELIX}/v1/connections/conn_9`, `${HELIX}/v1/connections/conn_9`]);
+  });
+
+  it("refusals carry Helix's fix link: error.fixUrl on the routes, error_uri on the token endpoint", async () => {
+    const fix = 'https://app.helixid.dev/agents/did%3Aweb%3Ax/connectors?connector=github-app';
+    const { connections: c } = client([
+      { status: 403, body: { error: { code: 'capability_missing', message: 'The agent needs github:repo:write', fixUrl: fix } } },
+      { status: 403, body: { error: 'grant_revoked', error_description: 'The grant is revoked', error_uri: 'https://app.helixid.dev/connections?tab=linked-accounts' } },
+      { status: 403, body: { error: 'connection_inactive', error_description: 'x', error_uri: '' } },
+      { status: 403, body: { error: { code: 'agent_inactive', message: 'x', fixUrl: 7 } } },
+    ]);
+    const missing = await c.connect({ connector: 'github-app', scopes: ['repo:write:o/r'], appUserId: 'u' }).catch((error: unknown) => error);
+    expect(missing).toMatchObject({ name: 'ConnectionFlowError', helixCode: 'capability_missing', fixUrl: fix, details: { reason: 'connection_refused', helixCode: 'capability_missing', fixUrl: fix } });
+    await expect(c.getToken({ connection: 'conn_1' })).rejects.toMatchObject({ helixCode: 'grant_revoked', fixUrl: 'https://app.helixid.dev/connections?tab=linked-accounts' });
+    const blank = await c.getToken({ connection: 'conn_1' }).catch((error: unknown) => error);
+    expect((blank as connections.ConnectionFlowError).fixUrl).toBeUndefined();
+    expect((blank as connections.ConnectionFlowError).details).not.toHaveProperty('fixUrl');
+    expect(((await c.status('conn_1').catch((error: unknown) => error)) as connections.ConnectionFlowError).fixUrl).toBeUndefined();
+  });
+
+  it('tools hand the fix link to the model with the refusal', async () => {
+    const fix = 'https://app.helixid.dev/connections?tab=linked-accounts&agent=did%3Ax';
+    const { connections: c } = client([{ status: 403, body: { error: { code: 'connection_inactive', message: 'revoked', fixUrl: fix } } }]);
+    const [list] = connections.tools(c, { userRef: 'u' });
+    expect(await list!.execute({})).toEqual({ ok: false, error: 'connection_inactive', message: 'revoked', fixUrl: fix });
+  });
+
+  it('gitEnv: the token in a per-command header for github.com and GH_TOKEN, never in a URL', () => {
+    const env = connections.gitEnv('ghs_abc123');
+    expect(env).toEqual({
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader',
+      GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from('x-access-token:ghs_abc123').toString('base64')}`,
+      GIT_TERMINAL_PROMPT: '0',
+      GH_TOKEN: 'ghs_abc123',
+    });
+    expect(connections.GIT_EXTRAHEADER_KEY).toBe(env['GIT_CONFIG_KEY_0']);
+    for (const bad of ['', 'a b', 'a\nb', 'a\r\nX-Evil: 1', undefined as unknown as string, 5 as unknown as string]) {
+      expect(() => connections.gitEnv(bad)).toThrow(TypeError);
+    }
   });
 });

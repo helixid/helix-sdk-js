@@ -10,24 +10,32 @@
  *
  * ```ts
  * const connections = kyaos.connections.createConnectionsClient({ helixUrl, signer });
- * const { connection, authorizationUrl } = await connections.connect({ connector: 'github', scopes: ['repo'], userRef: 'user-42' });
- * // show authorizationUrl to the user; they approve on Helix, then sign in at GitHub
- * await connections.waitUntilActive(connection.id);
- * const { accessToken } = await connections.getToken({ connection: connection.id });
+ * const scope = kyaos.connections.repoScope('read', 'acme/api');
+ * const started = await connections.connect({ connector: 'github-app', scopes: [scope], appUserId: 'u_42' });
+ * if (started.outcome !== 'already_connected') {
+ *   // link_created or link_reused: show started.authorizationUrl to the user;
+ *   // they approve on Helix, then sign in at GitHub
+ * }
+ * await connections.waitUntilActive(started);
+ * const { accessToken } = await connections.getToken({ connection: started.connection.id });
+ * // git clone with env: { ...process.env, ...kyaos.connections.gitEnv(accessToken) }
  * // later, when the user asks: what is linked, and unlink it
- * await connections.list('user-42');
- * await connections.disconnect({ connector: 'github', userRef: 'user-42' });
+ * await connections.list('u_42');
+ * await connections.disconnect({ connector: 'github-app', appUserId: 'u_42' });
  * ```
  *
- * `tools(client, { userRef })` gives the same two as chat tools
+ * `appUserId` is the app's own id for the person: Helix creates no account
+ * for them, it only remembers which upstream account they linked. Its
+ * earlier name, `userRef`, still works.
+ *
+ * `tools(client, { appUserId })` gives the same two as chat tools
  * (`list_connections`, `disconnect_connection`) for the agent's LLM, so a user
  * can say "disconnect my GitHub" without the developer writing that path.
  * Nothing in here is connector-specific: every connector Helix runs works the same way.
  *
- * Connectors: `github` (GitHub OAuth App; GitHub's own scopes such as `repo`)
- * and `github-app` (Helix's GitHub App; per-repository scopes from
- * `repoScope('read' | 'write', 'owner/repo')`, and every token GitHub narrows
- * to the asked repositories and access).
+ * GitHub is the `github-app` connector (Helix's GitHub App; per-repository
+ * scopes from `repoScope('read' | 'write', 'owner/repo')`, and every token
+ * GitHub narrows to the asked repositories and access).
  *
  * Every call is a request the agent signs with its DID key (a compact EdDSA
  * JWS with a typ per kind, the route's URL as audience and a single-use jti),
@@ -54,8 +62,8 @@ export const ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token'
 /** Header carrying the signed request on reads and revocations. */
 export const SIGNED_REQUEST_HEADER = 'x-helix-request';
 
-/** The `resource` each built-in connector's tokens are for. */
-export const CONNECTOR_RESOURCES: Readonly<Record<string, string>> = { github: 'https://api.github.com', 'github-app': 'https://api.github.com' };
+/** The `resource` each built-in connector's tokens are for. GitHub is `github-app` (Helix's GitHub App). */
+export const CONNECTOR_RESOURCES: Readonly<Record<string, string>> = { 'github-app': 'https://api.github.com' };
 
 /**
  * A `github-app` scope: one repository, read (clone, fetch) or write (also
@@ -69,6 +77,36 @@ export function repoScope(access: 'read' | 'write', repository: string): string 
   return `repo:${access}:${repository}`;
 }
 
+/** The git config key `gitEnv` sets: an extra HTTP header for https://github.com only. */
+export const GIT_EXTRAHEADER_KEY = 'http.https://github.com/.extraheader';
+
+/**
+ * The environment for one `git` or `gh` command with a GitHub token from
+ * `getToken`. Merge it over your own (`{ ...process.env, ...gitEnv(token) }`)
+ * and pass it to the command:
+ *
+ * - `git`: the token goes in a per-command HTTP header for https://github.com
+ *   (`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_0` / `GIT_CONFIG_VALUE_0`), never in
+ *   the remote URL or `.git/config`, so nothing is left on disk;
+ *   `GIT_TERMINAL_PROMPT=0` makes a refused token fail instead of prompting.
+ * - `gh`: `GH_TOKEN`.
+ *
+ * One `getToken` per action: the token is short-lived, so don't keep it.
+ */
+export function gitEnv(token: string): Record<string, string> {
+  if (typeof token !== 'string' || token.length === 0 || /\s/.test(token)) {
+    throw new TypeError('gitEnv needs the access token from getToken: a non-empty string with no spaces or line breaks');
+  }
+  const basic = Buffer.from(`x-access-token:${token}`, 'utf8').toString('base64');
+  return {
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: GIT_EXTRAHEADER_KEY,
+    GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+    GIT_TERMINAL_PROMPT: '0',
+    GH_TOKEN: token,
+  };
+}
+
 export type ConnectionStatus = 'pending' | 'authorizing' | 'active' | 'denied' | 'expired' | 'revoked';
 
 export interface Connection {
@@ -76,6 +114,9 @@ export interface Connection {
   agentDid: string;
   connector: string;
   label: string;
+  /** Your app's own id for the person, as the agent connected them. */
+  appUserId: string;
+  /** @deprecated The same as `appUserId` (its earlier name). */
   userRef: string;
   status: ConnectionStatus;
   scopes: string[];
@@ -88,31 +129,70 @@ export interface Connection {
   lastUsedAt: string | null;
 }
 
-export interface ConnectInput {
-  /** Connector id, e.g. `github`. */
+/**
+ * Who the user is: `appUserId`, your app's own id for the person. Helix
+ * doesn't create an account for them, it only remembers which upstream
+ * account they linked. `userRef` is its earlier name and still works; given
+ * both, they must be the same.
+ */
+export type AppUser =
+  | { appUserId: string; /** @deprecated Use `appUserId`. */ userRef?: string | undefined }
+  | { /** @deprecated Use `appUserId`. */ userRef: string; appUserId?: string | undefined };
+
+export type ConnectInput = {
+  /** Connector id: `github-app` for GitHub. */
   connector: string;
   scopes: readonly string[];
-  /** Your own id for the user (Helix keeps no account for them). */
-  userRef: string;
   /** Tells apart several accounts of one user at one connector; default `default`. */
-  label?: string;
-}
+  label?: string | undefined;
+  /**
+   * Where Helix sends the user after they approve or decline, with
+   * `?connection=<id>&status=active|denied`. It must be one of the agent's
+   * allowed return URLs (set in the console on the agent's page). Confirm
+   * with `status()`: don't trust the query string. Without one, poll with
+   * `waitUntilActive`.
+   */
+  returnUrl?: string | undefined;
+} & AppUser;
 
-export interface ConnectResult {
+/** What `connect` did: made a new link, handed back the still-valid one for the same request, or found the user already connected. */
+export type ConnectOutcome = 'link_created' | 'link_reused' | 'already_connected';
+
+export const ConnectOutcomes = {
+  LINK_CREATED: 'link_created',
+  LINK_REUSED: 'link_reused',
+  ALREADY_CONNECTED: 'already_connected',
+} as const satisfies Record<string, ConnectOutcome>;
+
+/** A link for the user: new (`link_created`), or the one still waiting for the same request (`link_reused`, the same URL). */
+export interface ConnectLink {
+  outcome: 'link_created' | 'link_reused';
   connection: Connection;
   /** Show this to the user: the Helix consent page, then the upstream's own sign-in. */
   authorizationUrl: string;
+  /** When the link stops working (10 minutes after it was made). */
   expiresAt: string;
 }
 
-export type TokenTarget = { connection: string } | { connector: string; userRef: string; label?: string };
+/** An active connection already covers everything asked: no link, nothing for the user to do. */
+export interface AlreadyConnected {
+  outcome: 'already_connected';
+  connection: Connection;
+  authorizationUrl?: undefined;
+  expiresAt?: undefined;
+}
+
+export type ConnectResult = ConnectLink | AlreadyConnected;
+
+/** A connection by id, or the user's connection at a connector (`appUserId`, plus `label` when they linked several accounts there). */
+export type TokenTarget = { connection: string } | ({ connector: string; label?: string | undefined } & AppUser);
 
 export interface TokenOptions {
   /**
    * The API the token is for. Given, it is signed into the request and sent,
    * and Helix refuses it unless it is exactly the connection's connector's.
-   * Left out with a `{ connector, userRef }` target, the connector's entry in
-   * `CONNECTOR_RESOURCES` is used (`https://api.github.com` for `github` and
+   * Left out with a `{ connector, appUserId }` target, the connector's entry
+   * in `CONNECTOR_RESOURCES` is used (`https://api.github.com` for
    * `github-app`); a connector not listed there throws
    * `connection_resource_required`. Left out with a `{ connection }` target,
    * none is sent and Helix uses the connection's connector's own.
@@ -148,14 +228,14 @@ export interface ConnectionsClientOptions {
 }
 
 export const ConnectionReasons = {
-  /** Helix refused the request; `helixCode` says why. */
+  /** Helix refused the request; `helixCode` says why, and `fixUrl`, when set, where the owner fixes it. */
   REFUSED: 'connection_refused',
   /** The user declined, the link expired, or the connection was revoked while waiting. */
   NOT_ACTIVE: 'connection_not_active',
   TIMEOUT: 'connection_timeout',
   /** Helix could not be reached. */
   UNREACHABLE: 'connection_unreachable',
-  /** A `{ connector, userRef }` token target names a connector with no known resource and none was given. */
+  /** A `{ connector, appUserId }` token target names a connector with no known resource and none was given. */
   RESOURCE_REQUIRED: 'connection_resource_required',
 } as const;
 export type ConnectionReason = (typeof ConnectionReasons)[keyof typeof ConnectionReasons];
@@ -164,16 +244,49 @@ export class ConnectionFlowError extends HelixError {
   public readonly reason: ConnectionReason;
   /** Helix's own code (`connection_inactive`, `invalid_scope`, ...), when it answered with one. */
   public readonly helixCode: string | undefined;
-  constructor(reason: ConnectionReason, message: string, status = 400, helixCode?: string) {
-    super('CONNECTION_FLOW_FAILED', message, status, { reason, ...(helixCode === undefined ? {} : { helixCode }) });
+  /**
+   * The console page where the refusal is fixed, when Helix sent one: the
+   * agent's Connectors section for a missing scope, the agent's page when it
+   * is revoked, Linked accounts when the connection is revoked, the verify
+   * page for an unverified email. Show it to the agent's owner.
+   */
+  public readonly fixUrl: string | undefined;
+  constructor(reason: ConnectionReason, message: string, status = 400, helixCode?: string, fixUrl?: string) {
+    super('CONNECTION_FLOW_FAILED', message, status, {
+      reason,
+      ...(helixCode === undefined ? {} : { helixCode }),
+      ...(fixUrl === undefined ? {} : { fixUrl }),
+    });
     this.name = 'ConnectionFlowError';
     this.reason = reason;
     this.helixCode = helixCode;
+    this.fixUrl = fixUrl;
   }
 }
 
 const defaultFetch: ConnectionsFetch = (url, init) => globalThis.fetch(url, init as RequestInit) as unknown as ReturnType<ConnectionsFetch>;
 const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** The user's id from `appUserId` or its earlier name `userRef`; both given, they must agree. */
+function appUserIdOf(user: { appUserId?: unknown; userRef?: unknown }): string {
+  const { appUserId, userRef } = user;
+  if (appUserId !== undefined && userRef !== undefined && appUserId !== userRef) {
+    throw new ConnectionFlowError(ConnectionReasons.REFUSED, 'appUserId and userRef (its earlier name) differ: give appUserId only', 400, 'invalid_request');
+  }
+  const value = appUserId ?? userRef;
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new ConnectionFlowError(ConnectionReasons.REFUSED, "Name the user with appUserId: your app's own id for the person", 400, 'invalid_request');
+  }
+  return value;
+}
+
+/** Helix's link to the fix: `error.fixUrl` on the connection routes, `error_uri` on the token endpoint (RFC 6749). */
+function fixUrlOf(body: unknown): string | undefined {
+  const uri = (body as { error_uri?: unknown } | undefined)?.error_uri;
+  if (typeof uri === 'string' && uri.length > 0) return uri;
+  const fix = ((body as { error?: unknown } | undefined)?.error as { fixUrl?: unknown } | undefined)?.fixUrl;
+  return typeof fix === 'string' && fix.length > 0 ? fix : undefined;
+}
 
 export interface ListOptions {
   /** Only this connector's connections. */
@@ -190,24 +303,40 @@ export interface RevokeResult {
 }
 
 export interface ConnectionsClient {
+  /**
+   * Asks Helix to link the user's account. `outcome` says what happened:
+   * - `link_created`: a new link; show `authorizationUrl` to the user.
+   * - `link_reused`: a link for the same request (connector, user, label,
+   *   scopes and return URL) is still waiting; the same `authorizationUrl` again.
+   * - `already_connected`: an active connection already covers everything
+   *   asked; no link, and the user does nothing. A write connection covers read.
+   *
+   * A link nobody finishes expires after 10 minutes, and any token it picked
+   * up is revoked and deleted.
+   */
   connect(input: ConnectInput): Promise<ConnectResult>;
   status(connectionId: string): Promise<Connection>;
   /** The user's live connections held by this agent (active, or still being linked), newest first. */
-  list(userRef: string, options?: ListOptions): Promise<Connection[]>;
-  /** Polls until the user finished (active), or throws when they declined, the link expired, or `timeoutMs` passed. */
-  waitUntilActive(connectionId: string, options?: { timeoutMs?: number; intervalMs?: number }): Promise<Connection>;
+  list(appUserId: string, options?: ListOptions): Promise<Connection[]>;
   /**
-   * The user's upstream token for one call. By connector + userRef, Helix uses
-   * the newest of the user's connections whose grant covers `options.scope`
-   * (a read grant and a later write grant can both be live).
+   * Polls until the user finished (active), or throws when they declined, the
+   * link expired, or `timeoutMs` passed. Pass `connect`'s result to return at
+   * once when it was `already_connected`, or a connection id.
+   */
+  waitUntilActive(connection: string | ConnectResult, options?: { timeoutMs?: number; intervalMs?: number }): Promise<Connection>;
+  /**
+   * The user's upstream token for one call. By connector + appUserId, Helix
+   * uses the newest of the user's connections whose grant covers
+   * `options.scope` (a read grant and a later write grant can both be live;
+   * a read request gets a read-only token).
    */
   getToken(target: TokenTarget, options?: TokenOptions): Promise<UpstreamToken>;
   revoke(connectionId: string): Promise<RevokeResult>;
   /**
    * Revokes connections named like a token target: one by id, or every active
-   * connection of connector + userRef (+ label) - each a grant VC the user gave
-   * this agent there. Helix revokes the grants and the upstream tokens. Throws
-   * `connection_not_found` when nothing active matches.
+   * connection of connector + appUserId (+ label) - each a grant VC the user
+   * gave this agent there. Helix revokes the grants and the upstream tokens.
+   * Throws `connection_not_found` when nothing active matches.
    */
   disconnect(target: TokenTarget): Promise<RevokeResult>;
 }
@@ -237,7 +366,7 @@ export function createConnectionsClient(options: ConnectionsClientOptions): Conn
       body = undefined;
     }
     if (!response.ok) {
-      // Connection routes answer {error: {code, message}}; the token endpoint answers RFC 6749 {error, error_description}.
+      // Connection routes answer {error: {code, message, fixUrl?}}; the token endpoint answers RFC 6749 {error, error_description, error_uri?}.
       const error = (body as { error?: unknown; error_description?: unknown } | undefined)?.error;
       const code = typeof error === 'string' ? error : typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : undefined;
       const message =
@@ -246,22 +375,28 @@ export function createConnectionsClient(options: ConnectionsClientOptions): Conn
           : typeof (error as { message?: unknown })?.message === 'string'
             ? (error as { message: string }).message
             : `Helix answered HTTP ${response.status}`;
-      throw new ConnectionFlowError(ConnectionReasons.REFUSED, message, response.status, code);
+      throw new ConnectionFlowError(ConnectionReasons.REFUSED, message, response.status, code, fixUrlOf(body));
     }
     return body;
   };
 
   const connectionUrl = (id: string): string => `${base}/v1/connections/${encodeURIComponent(id)}`;
   const collectionUrl = `${base}/v1/connections`;
+  /** The signed claims naming a connector's connection for one user. */
+  const userClaims = (target: { connector: string; label?: string | undefined } & AppUser): Record<string, unknown> => ({
+    connector: target.connector,
+    appUserId: appUserIdOf(target),
+    ...(target.label === undefined ? {} : { label: target.label }),
+  });
 
   const client: ConnectionsClient = {
     async connect(input) {
       const request = await sign(
-        { connector: input.connector, scopes: [...input.scopes], userRef: input.userRef, ...(input.label === undefined ? {} : { label: input.label }) },
+        { ...userClaims(input), scopes: [...input.scopes], ...(input.returnUrl === undefined ? {} : { returnUrl: input.returnUrl }) },
         CONNECTION_REQUEST_TYP,
-        `${base}/v1/connections`,
+        collectionUrl,
       );
-      return (await call(`${base}/v1/connections`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ request }) })) as ConnectResult;
+      return (await call(collectionUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ request }) })) as ConnectResult;
     },
 
     async status(connectionId) {
@@ -269,15 +404,18 @@ export function createConnectionsClient(options: ConnectionsClientOptions): Conn
       return (await call(url, { method: 'GET', headers: { [SIGNED_REQUEST_HEADER]: await sign({}, CONNECTION_READ_TYP, url) } })) as Connection;
     },
 
-    async list(userRef, listOptions = {}) {
-      const claims = { userRef, ...(listOptions.connector === undefined ? {} : { connector: listOptions.connector }) };
+    async list(appUserId, listOptions = {}) {
+      const claims = { appUserId: appUserIdOf({ appUserId }), ...(listOptions.connector === undefined ? {} : { connector: listOptions.connector }) };
       const body = (await call(collectionUrl, { method: 'GET', headers: { [SIGNED_REQUEST_HEADER]: await sign(claims, CONNECTION_READ_TYP, collectionUrl) } })) as {
         connections: Connection[];
       };
       return body.connections;
     },
 
-    async waitUntilActive(connectionId, wait = {}) {
+    async waitUntilActive(target, wait = {}) {
+      // Already connected: the connection is active and there is nothing to wait for.
+      if (typeof target !== 'string' && target.outcome === ConnectOutcomes.ALREADY_CONNECTED) return target.connection;
+      const connectionId = typeof target === 'string' ? target : target.connection.id;
       const deadline = clock() + (wait.timeoutMs ?? 600_000);
       const interval = wait.intervalMs ?? 2_000;
       for (;;) {
@@ -295,10 +433,7 @@ export function createConnectionsClient(options: ConnectionsClientOptions): Conn
       // By connection id with no resource named, none is sent: Helix knows the connection's connector and uses its resource.
       const resource = tokenOptions.resource ?? ('connector' in target ? CONNECTOR_RESOURCES[target.connector] : undefined);
       if (!resource && 'connector' in target) throw new ConnectionFlowError(ConnectionReasons.RESOURCE_REQUIRED, 'Name the resource the token is for', 400);
-      const claims: Record<string, unknown> =
-        'connection' in target
-          ? { connection: target.connection }
-          : { connector: target.connector, userRef: target.userRef, ...(target.label === undefined ? {} : { label: target.label }) };
+      const claims: Record<string, unknown> = 'connection' in target ? { connection: target.connection } : userClaims(target);
       // The resource is signed too, so a captured request cannot be spent on another API.
       const subjectToken = await sign(
         { ...claims, ...(resource ? { resource } : {}), ...(tokenOptions.grant === undefined ? {} : { grant: tokenOptions.grant }) },
@@ -333,10 +468,9 @@ export function createConnectionsClient(options: ConnectionsClientOptions): Conn
 
     async disconnect(target) {
       if ('connection' in target) return client.revoke(target.connection);
-      const claims = { connector: target.connector, userRef: target.userRef, ...(target.label === undefined ? {} : { label: target.label }) };
       return (await call(collectionUrl, {
         method: 'DELETE',
-        headers: { [SIGNED_REQUEST_HEADER]: await sign(claims, CONNECTION_REVOCATION_TYP, collectionUrl) },
+        headers: { [SIGNED_REQUEST_HEADER]: await sign(userClaims(target), CONNECTION_REVOCATION_TYP, collectionUrl) },
       })) as RevokeResult;
     },
   };
@@ -357,14 +491,16 @@ export interface ConnectionTool {
     required: string[];
     additionalProperties: false;
   };
-  /** Never throws for something Helix refused: returns `{ ok: false, error, message }` so the model can tell the user or ask which one. */
+  /**
+   * Never throws for something Helix refused: returns `{ ok: false, error,
+   * message, fixUrl? }` so the model can tell the user, give the owner the
+   * fix link, or ask which one.
+   */
   execute(input: Record<string, unknown>): Promise<unknown>;
 }
 
-export interface ConnectionToolsOptions {
-  /** The user the conversation is with: the same `userRef` the agent connected them under. */
-  userRef: string;
-}
+/** The user the conversation is with: the same `appUserId` (or `userRef`, its earlier name) the agent connected them under. */
+export type ConnectionToolsOptions = AppUser;
 
 interface ToolConnection {
   connector: string;
@@ -387,8 +523,10 @@ const optionalText = (input: Record<string, unknown>, key: string): string | und
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
 };
 
-const refused = (error: unknown): { ok: false; error: string; message: string } => {
-  if (error instanceof ConnectionFlowError) return { ok: false, error: error.helixCode ?? error.reason, message: error.message };
+const refused = (error: unknown): { ok: false; error: string; message: string; fixUrl?: string } => {
+  if (error instanceof ConnectionFlowError) {
+    return { ok: false, error: error.helixCode ?? error.reason, message: error.message, ...(error.fixUrl === undefined ? {} : { fixUrl: error.fixUrl }) };
+  }
   throw error;
 };
 
@@ -398,22 +536,22 @@ const refused = (error: unknown): { ok: false; error: string; message: string } 
  * revokes the grant and the upstream token). Pass them to the agent's LLM.
  */
 export function tools(client: ConnectionsClient, options: ConnectionToolsOptions): ConnectionTool[] {
-  const { userRef } = options;
+  const appUserId = appUserIdOf(options);
   return [
     {
       name: 'list_connections',
       description:
-        'List the accounts the user has connected to this agent through Helix (for example GitHub), with the account name, status and scopes. Use it when the user asks what is connected, or before disconnecting.',
+        'List the accounts the user has connected to this agent through Helix (for example GitHub, connector "github-app"), with the account name, status and scopes. Use it when the user asks what is connected, or before disconnecting.',
       inputSchema: {
         type: 'object',
-        properties: { connector: { type: 'string', description: 'Only this service, e.g. "github". Leave out for all.' } },
+        properties: { connector: { type: 'string', description: 'Only this service, e.g. "github-app" for GitHub. Leave out for all.' } },
         required: [],
         additionalProperties: false,
       },
       async execute(input): Promise<unknown> {
         try {
           const connector = optionalText(input, 'connector');
-          const connections = await client.list(userRef, connector === undefined ? {} : { connector });
+          const connections = await client.list(appUserId, connector === undefined ? {} : { connector });
           return { ok: true, connections: connections.map(toolConnection) };
         } catch (error) {
           return refused(error);
@@ -427,7 +565,7 @@ export function tools(client: ConnectionsClient, options: ConnectionToolsOptions
       inputSchema: {
         type: 'object',
         properties: {
-          connector: { type: 'string', description: 'The service to disconnect, e.g. "github". Leave out when the user did not say.' },
+          connector: { type: 'string', description: 'The service to disconnect, e.g. "github-app" for GitHub (from list_connections). Leave out when the user did not say.' },
           label: { type: 'string', description: 'Which account, when the user connected several at that service (from list_connections).' },
         },
         required: [],
@@ -441,7 +579,7 @@ export function tools(client: ConnectionsClient, options: ConnectionToolsOptions
             // No service named: unambiguous only when the user has one connected
             // account (one connector + label; a read and a later write grant
             // there are the same account and go together).
-            const active = (await client.list(userRef)).filter((connection) => connection.status === 'active');
+            const active = (await client.list(appUserId)).filter((connection) => connection.status === 'active');
             const accounts = new Map(active.map((connection) => [`${connection.connector}\u0000${connection.label}`, connection]));
             if (accounts.size === 0) return { ok: false, error: 'connection_not_found', message: 'The user has nothing connected to disconnect' };
             if (accounts.size > 1) {
@@ -451,7 +589,7 @@ export function tools(client: ConnectionsClient, options: ConnectionToolsOptions
             connector = only.connector;
             label = only.label;
           }
-          const { connection, connections, upstreamRevoked } = await client.disconnect({ connector, userRef, ...(label === undefined ? {} : { label }) });
+          const { connection, connections, upstreamRevoked } = await client.disconnect({ connector, appUserId, ...(label === undefined ? {} : { label }) });
           return { ok: true, disconnected: (connections ?? [connection]).map(toolConnection), upstreamRevoked };
         } catch (error) {
           return refused(error);
