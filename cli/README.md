@@ -144,8 +144,60 @@ helix custody take --did did:web:... --out ./agent --admin-key ...
 Custodial subjects are labelled `custody: helix` and are not counted in
 KYA-OS conformance claims. Their proofs still verify.
 
+### `helix connect` (check a GitHub connection)
+
+Checks a connection end to end, with no code, as the agent:
+
+```bash
+export HELIX_AGENT_DID=did:web:...   # the agent, from the console
+export HELIX_API_KEY=...             # the agent's API key, from the console
+helix connect github --repo acme/api --access read --app-user-id u_42
+```
+
+1. It asks Helix to connect the person's GitHub for that repository.
+2. It prints the consent link, or "already connected" when an active
+   connection already covers it (a second run asks the person for nothing).
+3. It waits while the person approves on Helix and signs in at GitHub.
+4. It gets a token and makes one harmless GitHub call with it (it reads the
+   repository's metadata).
+5. It prints success, or Helix's exact refusal with the console link that
+   fixes it (for example the agent's Connectors section when its base visa
+   lacks `github:repo:write`).
+
+It never prints the token.
+
+`--app-user-id` is your app's own id for the person. Helix doesn't create an
+account for them, it only remembers which GitHub account they linked.
+`--access write` asks for read and write; read and write also covers read.
+GitHub connects through Helix's GitHub App, with the permissions contents
+(read and write) and metadata (read).
+
+Other options: `--label` (which of the person's GitHub accounts),
+`--return-url` (one of the agent's allowed return URLs), `--timeout <seconds>`
+(default 600) and `--api-url` (default `HELIX_API_URL`, else
+`https://api.helixid.dev`). An agent that holds its own key sets
+`HELIX_SIGNING_KEY` in place of `HELIX_API_KEY`.
+
+A link nobody finishes expires after 10 minutes, and any GitHub token it
+picked up is revoked and deleted.
+
+### `helix connections list` and `helix connections disconnect`
+
+```bash
+# The person's connections held by this agent (active, or still being linked)
+helix connections list --app-user-id u_42 [--connector github]
+
+# Disconnect: Helix revokes the person's grants and the GitHub tokens
+helix connections disconnect --app-user-id u_42 --connector github [--label work]
+helix connections disconnect --connection conn_123
+```
+
 ## Environment variables
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `HELIX_WALLET_PASSPHRASE` | Always | Wallet encryption passphrase |
+| `HELIX_WALLET_PASSPHRASE` | Wallet commands | Wallet encryption passphrase |
+| `HELIX_AGENT_DID` | `connect`, `connections` | The agent's DID |
+| `HELIX_API_KEY` | `connect`, `connections` | The agent's API key (Helix holds the agent's key) |
+| `HELIX_SIGNING_KEY` | Instead of `HELIX_API_KEY` | The agent's own private key, when it holds it |
+| `HELIX_API_URL` | No | Helix API base URL (`connect` and `connections` default to `https://api.helixid.dev`) |

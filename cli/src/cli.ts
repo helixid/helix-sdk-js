@@ -3,6 +3,7 @@ import { runAgentOnboard } from './commands/agent.js';
 import { runDidCreate } from './commands/did.js';
 import { runIssuerInit } from './commands/issuer.js';
 import { runCustodyTake, runInit } from './commands/init.js';
+import { DEFAULT_CONNECT_API_URL, runConnect, runConnectionsDisconnect, runConnectionsList } from './commands/connect.js';
 import { runRevoke } from './commands/revoke.js';
 import { runStatusListCreate } from './commands/status-list.js';
 import { runVcIssue } from './commands/vc.js';
@@ -189,6 +190,59 @@ export function createProgram(): Command {
         adminKey: options.adminKey,
         subject: options.subject,
         overlap: options.overlap,
+      });
+    });
+
+  // connect, connections <subcommands>: run as the agent (HELIX_AGENT_DID with HELIX_API_KEY, or HELIX_SIGNING_KEY).
+  const connectApiUrl = process.env.HELIX_API_URL ?? DEFAULT_CONNECT_API_URL;
+  program
+    .command('connect')
+    .description('Check a GitHub connection end to end: print the consent link (or "already connected"), wait for the user, then make one read-only GitHub call with a token (never printed)')
+    .argument('<connector>', 'github (Helix\'s GitHub App)')
+    .requiredOption('--repo <owner/repo>', 'The repository to ask for')
+    .option('--access <level>', 'read, or write (read and write)', 'read')
+    .requiredOption('--app-user-id <id>', "Your app's own id for the person (Helix creates no account for them)")
+    .option('--label <label>', 'Which of the person\'s GitHub accounts, when they link several')
+    .option('--return-url <url>', "Where Helix sends the person afterwards: one of the agent's allowed return URLs")
+    .option('--api-url <url>', 'Helix API base URL', connectApiUrl)
+    .option('--timeout <seconds>', 'How long to wait for the person', (value) => Number.parseInt(value, 10), 600)
+    .action(async (connector: string, options) => {
+      await runConnect({
+        connector,
+        repo: options.repo,
+        access: options.access,
+        appUserId: options.appUserId,
+        label: options.label,
+        returnUrl: options.returnUrl,
+        apiUrl: options.apiUrl,
+        timeout: options.timeout,
+      });
+    });
+  const connectionsCmd = program.command('connections').description("A person's connections held by this agent");
+  connectionsCmd
+    .command('list')
+    .description("List the person's connections (active, or still being linked)")
+    .requiredOption('--app-user-id <id>', "Your app's own id for the person")
+    .option('--connector <name>', 'Only this connector, e.g. github')
+    .option('--api-url <url>', 'Helix API base URL', connectApiUrl)
+    .action(async (options) => {
+      await runConnectionsList({ appUserId: options.appUserId, connector: options.connector, apiUrl: options.apiUrl });
+    });
+  connectionsCmd
+    .command('disconnect')
+    .description("Disconnect: Helix revokes the person's grants and the upstream tokens")
+    .option('--app-user-id <id>', "Your app's own id for the person")
+    .option('--connector <name>', 'The connector, e.g. github')
+    .option('--label <label>', 'Which account, when the person linked several')
+    .option('--connection <id>', 'One connection by id, in place of --app-user-id and --connector')
+    .option('--api-url <url>', 'Helix API base URL', connectApiUrl)
+    .action(async (options) => {
+      await runConnectionsDisconnect({
+        appUserId: options.appUserId,
+        connector: options.connector,
+        label: options.label,
+        connection: options.connection,
+        apiUrl: options.apiUrl,
       });
     });
 
