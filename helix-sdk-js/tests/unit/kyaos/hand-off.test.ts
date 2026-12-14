@@ -4,7 +4,7 @@
 // A hand-off signed in the SDK: the entry on the agent's own list, the link, the agent's own list when it
 // holds its key, and the copy Helix keeps. Against a stand-in for Helix that records each request.
 import { describe, expect, it, vi } from 'vitest';
-import { generateKeyPair } from '../../../src/index.js';
+import { DEFAULT_MAX_DOCUMENT_BYTES, generateKeyPair } from '../../../src/index.js';
 import { publicKeyToMultibase } from '../../../src/core/keys.js';
 import { HelixCustodialSigner } from '../../../src/core/custody/custodial-signer.js';
 import { EnvSigner, HandOffError, LINK_COPY_REQUEST_TYP, STATUS_ENTRY_REQUEST_TYP, buildDelegationHop, handOff, readJwsHeader, verifier, verifyJwsByKid, type HandOffFetch, type SignedDelegationHop } from '../../../src/core/kyaos/index.js';
@@ -177,5 +177,15 @@ describe('handOff: an agent hands work on, signing the link itself', () => {
     await expect(handOff({ helixUrl: HELIX, signer, invoker: RECEIVER, serviceDid: SERVICE, scopes: ['orders:read'], fetch: noCard })).rejects.toMatchObject({ message: expect.stringContaining('names no delegation depth limit') });
     const cardGone: HandOffFetch = async (url, init) => (url.endsWith('/card.json') ? { ok: false, status: 404, json: async () => ({}) } : withDocuments(url, init));
     await expect(handOff({ helixUrl: HELIX, signer, invoker: RECEIVER, serviceDid: SERVICE, scopes: ['orders:read'], fetch: cardGone })).rejects.toMatchObject({ step: 'depth' });
+
+    // A card whose raw body is over the document size limit reads as not served, and is never parsed.
+    const gone = await handOff({ helixUrl: HELIX, signer, invoker: RECEIVER, serviceDid: SERVICE, scopes: ['orders:read'], fetch: cardGone }).catch((error: Error) => error.message);
+    const parse = vi.fn(async () => cardOf(didWeb, 0));
+    const cardHuge: HandOffFetch = async (url, init) =>
+      url.endsWith('/card.json') ? ({ ok: true, status: 200, json: parse, text: async () => `${JSON.stringify(cardOf(didWeb, 0))}${' '.repeat(DEFAULT_MAX_DOCUMENT_BYTES)}` } as never) : withDocuments(url, init);
+    await expect(handOff({ helixUrl: HELIX, signer, invoker: RECEIVER, serviceDid: SERVICE, scopes: ['orders:read'], fetch: cardHuge })).rejects.toMatchObject({ step: 'depth', message: gone });
+    expect(parse).not.toHaveBeenCalled();
+    const cardNotJson: HandOffFetch = async (url, init) => (url.endsWith('/card.json') ? ({ ok: true, status: 200, json: parse, text: async () => '<html>' } as never) : withDocuments(url, init));
+    await expect(handOff({ helixUrl: HELIX, signer, invoker: RECEIVER, serviceDid: SERVICE, scopes: ['orders:read'], fetch: cardNotJson })).rejects.toMatchObject({ step: 'depth' });
   });
 });

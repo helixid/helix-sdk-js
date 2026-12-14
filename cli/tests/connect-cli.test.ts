@@ -8,7 +8,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const commands = vi.hoisted(() => ({ runConnect: vi.fn(), runConnectionsList: vi.fn(), runConnectionsDisconnect: vi.fn() }));
-vi.mock('../src/commands/connect.js', () => ({ DEFAULT_CONNECT_API_URL: 'https://api.helixid.dev', ...commands }));
+vi.mock('../src/commands/connect.js', async (importOriginal) => ({ ...(await importOriginal<object>()), DEFAULT_CONNECT_API_URL: 'https://api.helixid.dev', ...commands }));
 
 const { runCli } = await import('../src/cli.js');
 const helix = (...args: string[]): Promise<void> => runCli(['node', 'helix', ...args]);
@@ -39,6 +39,24 @@ describe('helix connect / connections on the command line', () => {
       apiUrl: 'https://helix.test',
       timeout: 30,
     });
+  });
+
+  it('helix connect refuses a --timeout that is not a whole number of seconds, and runs nothing', async () => {
+    const written: string[] = [];
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => (written.push(String(chunk)), true));
+    const exit = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+      throw new Error(`exit ${code}`);
+    }) as never);
+    try {
+      for (const bad of ['abc', '0', '-5']) {
+        await expect(helix('connect', 'github', '--repo', 'acme/api', '--app-user-id', 'u_42', '--timeout', bad)).rejects.toThrow('exit 1');
+        expect(written.join('')).toContain(`--timeout is a whole number of seconds above 0, not "${bad}"`);
+      }
+      expect(commands.runConnect).not.toHaveBeenCalled();
+    } finally {
+      exit.mockRestore();
+      vi.restoreAllMocks();
+    }
   });
 
   it('helix connections list and disconnect', async () => {

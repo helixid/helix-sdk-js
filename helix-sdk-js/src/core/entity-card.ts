@@ -36,7 +36,7 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { HelixError } from './HelixError.js';
-import { documentTooLargeMessage, isDocumentTooLarge } from './document-limits.js';
+import { DocumentTooLargeError, documentTooLargeMessage, isDocumentTooLarge, readJsonDocument, type JsonDocumentResponse } from './document-limits.js';
 
 // ── Errors ──────────────────────────────────────────────────────────────────
 
@@ -659,8 +659,12 @@ export function defaultOutboundFetch(): SafeFetch {
 // ── Resolution ──────────────────────────────────────────────────────────────
 
 export interface ResolveEntityCardOptions {
-  /** Replaces the SDK's SafeFetch; a `fetch`-compatible function that returns a `Response` qualifies. */
-  fetch?: ((url: string, init?: { headers?: Record<string, string> }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>) | undefined;
+  /**
+   * Replaces the SDK's SafeFetch; a `fetch`-compatible function that returns
+   * a `Response` qualifies. With `text()` (or a streamed `body`) the raw body
+   * is measured against the document size limit before it is parsed.
+   */
+  fetch?: ((url: string, init?: { headers?: Record<string, string> }) => Promise<{ ok: boolean; status: number } & JsonDocumentResponse>) | undefined;
 }
 
 export interface ResolvedEntityCard {
@@ -672,7 +676,7 @@ export interface ResolvedEntityCard {
 
 async function readJson(url: string, options: ResolveEntityCardOptions, what: string): Promise<unknown> {
   const fetchLike = options.fetch ?? defaultOutboundFetch();
-  let response: { ok: boolean; status: number; json(): Promise<unknown> };
+  let response: { ok: boolean; status: number } & JsonDocumentResponse;
   try {
     response = await fetchLike(url, { headers: { accept: 'application/json' } });
   } catch (error) {
@@ -680,8 +684,10 @@ async function readJson(url: string, options: ResolveEntityCardOptions, what: st
   }
   if (!response.ok) throw new EntityCardError(`${what}_unavailable`, `${what} at ${url} answered HTTP ${response.status}`);
   try {
-    return await response.json();
-  } catch {
+    // The raw body is measured before it is parsed: a document over the size limit is never parsed.
+    return await readJsonDocument(response);
+  } catch (error) {
+    if (error instanceof DocumentTooLargeError) throw new EntityCardError(`${what}_unavailable`, `${what} at ${url}: ${documentTooLargeMessage(`the ${what.replace('_', ' ')}`)}`);
     throw new EntityCardError(`${what}_unavailable`, `${what} at ${url} is not JSON`);
   }
 }

@@ -12,6 +12,7 @@ import {
   connectorId,
   connectorName,
   describeRefusal,
+  parseTimeoutSeconds,
   runConnect,
   runConnectionsDisconnect,
   runConnectionsList,
@@ -94,7 +95,7 @@ describe('helix connect', () => {
     expect(lines[0]).toBe('Ask the user to open this link to let this agent read acme/api (it expires at 2026-12-14T10:10:00.000Z):');
     expect(lines[1]).toBe(`  ${LINK}`);
     expect(lines).toContain('Connected: octocat.');
-    expect(lines.at(-1)).toMatch(/The connection works: GitHub answered for acme\/api with a token Helix minted for octocat \(repo:read:acme\/api\)/);
+    expect(lines.at(-1)).toMatch(/The connection works: GitHub answered for acme\/api with a read-only token Helix minted for octocat \(repo:read:acme\/api\)/);
     expect(lines.join('\n')).not.toContain(TOKEN);
 
     const connect = claims(JSON.parse(stand.calls[0]!.body!).request as string);
@@ -116,6 +117,30 @@ describe('helix connect', () => {
     expect(lines.some((line) => line.includes('Connected:'))).toBe(false);
     expect(stand.calls.map((call) => call.url)).toEqual([`${HELIX}/v1/connections`, `${HELIX}/v1/token`]);
     expect(claims(JSON.parse(stand.calls[0]!.body!).request as string)).toMatchObject({ label: 'work', returnUrl: 'https://app.example/back', scopes: ['repo:write:acme/api'] });
+  });
+
+  it('asks for write but checks with a read-only token: its one GET needs no more', async () => {
+    const { lines, stand, deps } = run([
+      { body: { outcome: 'already_connected', connection: connection({ scopes: ['repo:write:acme/api'] }) } },
+      { body: { access_token: TOKEN, scope: 'repo:read:acme/api' } },
+    ]);
+    await runConnect({ connector: 'github', repo: 'acme/api', access: 'write', appUserId: 'u_42' }, deps);
+    expect(claims(JSON.parse(stand.calls[0]!.body!).request as string)).toMatchObject({ scopes: ['repo:write:acme/api'] });
+    expect(Object.fromEntries(new URLSearchParams(stand.calls[1]!.body))['scope']).toBe('repo:read:acme/api');
+    expect(lines.at(-1)).toContain('with a read-only token Helix minted for octocat (repo:read:acme/api)');
+  });
+
+  it('refuses a timeout that is not a whole number of seconds above 0, before asking Helix anything', async () => {
+    expect(parseTimeoutSeconds('30')).toBe(30);
+    expect(parseTimeoutSeconds(' 600 ')).toBe(600);
+    for (const bad of ['abc', '', '0', '-5', '1.5', '1e3', '30s', '99999999999999999999']) {
+      expect(() => parseTimeoutSeconds(bad)).toThrow(`--timeout is a whole number of seconds above 0, not "${bad}"`);
+    }
+    const { stand, deps } = run([]);
+    for (const bad of [Number.NaN, 0, -1, 1.5, Number.POSITIVE_INFINITY]) {
+      await expect(runConnect({ connector: 'github', repo: 'acme/api', appUserId: 'u', timeout: bad }, deps)).rejects.toThrow('--timeout is a whole number of seconds above 0');
+    }
+    expect(stand.calls).toHaveLength(0);
   });
 
   it('says when the link is the one from before, and names the account by id when GitHub gave no login', async () => {

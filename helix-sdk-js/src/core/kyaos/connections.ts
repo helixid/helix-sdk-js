@@ -17,7 +17,7 @@
  *   // they approve on Helix, then sign in at GitHub
  * }
  * await connections.waitUntilActive(started);
- * const { accessToken } = await connections.getToken({ connection: started.connection.id });
+ * const { accessToken } = await connections.getToken({ connection: started.connection.id }, { scope: [scope] });
  * // git clone with env: { ...process.env, ...kyaos.connections.gitEnv(accessToken) }
  * // later, when the user asks: what is linked, and unlink it
  * await connections.list('u_42');
@@ -28,9 +28,10 @@
  * for them, it only remembers which upstream account they linked. Its
  * earlier name, `userRef`, still works.
  *
- * `tools(client, { appUserId })` gives the same two as chat tools
- * (`list_connections`, `disconnect_connection`) for the agent's LLM, so a user
- * can say "disconnect my GitHub" without the developer writing that path.
+ * `tools(client, { appUserId })` gives chat tools for the agent's LLM
+ * (`list_connections`, `disconnect_connection`, `request_connection`), so a
+ * user can say "connect my GitHub" or "disconnect my GitHub" without the
+ * developer writing that path.
  * Nothing in here is connector-specific: every connector Helix runs works the same way.
  *
  * GitHub is the `github-app` connector (Helix's GitHub App; per-repository
@@ -92,6 +93,10 @@ export const GIT_EXTRAHEADER_KEY = 'http.https://github.com/.extraheader';
  * - `gh`: `GH_TOKEN`.
  *
  * One `getToken` per action: the token is short-lived, so don't keep it.
+ *
+ * It sets `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` and `GIT_CONFIG_VALUE_0`, so
+ * merged over an environment that already passes git config through those
+ * variables, it replaces them.
  */
 export function gitEnv(token: string): Record<string, string> {
   if (typeof token !== 'string' || token.length === 0 || /\s/.test(token)) {
@@ -198,8 +203,13 @@ export interface TokenOptions {
    * none is sent and Helix uses the connection's connector's own.
    */
   resource?: string;
-  /** Narrow to some of the connection's scopes. */
-  scope?: readonly string[];
+  /**
+   * The scopes the token is for: some or all of the connection's, e.g.
+   * `[repoScope('read', 'acme/api')]`. Required: a token always names its
+   * scope, and Helix refuses a request without one. Left out or empty,
+   * `getToken` throws `scope_required` before anything is sent.
+   */
+  scope: readonly string[];
   /** The grant VC id the agent acts under (`connection.grant.id`); Helix refuses the exchange if it is not the connection's. */
   grant?: string;
 }
@@ -237,6 +247,8 @@ export const ConnectionReasons = {
   UNREACHABLE: 'connection_unreachable',
   /** A `{ connector, appUserId }` token target names a connector with no known resource and none was given. */
   RESOURCE_REQUIRED: 'connection_resource_required',
+  /** A token request named no scope: every token names its scope. Nothing was sent. */
+  SCOPE_REQUIRED: 'scope_required',
 } as const;
 export type ConnectionReason = (typeof ConnectionReasons)[keyof typeof ConnectionReasons];
 
@@ -280,6 +292,14 @@ function appUserIdOf(user: { appUserId?: unknown; userRef?: unknown }): string {
   return value;
 }
 
+/**
+ * The signed claims naming the person: `appUserId`, and `userRef` with the
+ * same value, its earlier name, so a Helix from before `appUserId` reads it too.
+ */
+function personClaims(appUserId: string): { appUserId: string; userRef: string } {
+  return { appUserId, userRef: appUserId };
+}
+
 /** Helix's link to the fix: `error.fixUrl` on the connection routes, `error_uri` on the token endpoint (RFC 6749). */
 function fixUrlOf(body: unknown): string | undefined {
   const uri = (body as { error_uri?: unknown } | undefined)?.error_uri;
@@ -291,6 +311,8 @@ function fixUrlOf(body: unknown): string | undefined {
 export interface ListOptions {
   /** Only this connector's connections. */
   connector?: string;
+  /** @deprecated The earlier name of `appUserId`, given here in its place (`list(undefined, { userRef })`); both given, they must be the same. */
+  userRef?: string;
 }
 
 export interface RevokeResult {
@@ -317,7 +339,7 @@ export interface ConnectionsClient {
   connect(input: ConnectInput): Promise<ConnectResult>;
   status(connectionId: string): Promise<Connection>;
   /** The user's live connections held by this agent (active, or still being linked), newest first. */
-  list(appUserId: string, options?: ListOptions): Promise<Connection[]>;
+  list(appUserId: string | undefined, options?: ListOptions): Promise<Connection[]>;
   /**
    * Polls until the user finished (active), or throws when they declined, the
    * link expired, or `timeoutMs` passed. Pass `connect`'s result to return at
@@ -325,12 +347,13 @@ export interface ConnectionsClient {
    */
   waitUntilActive(connection: string | ConnectResult, options?: { timeoutMs?: number; intervalMs?: number }): Promise<Connection>;
   /**
-   * The user's upstream token for one call. By connector + appUserId, Helix
-   * uses the newest of the user's connections whose grant covers
-   * `options.scope` (a read grant and a later write grant can both be live;
-   * a read request gets a read-only token).
+   * The user's upstream token for one call, for `options.scope` (required:
+   * without it, `scope_required` is thrown and nothing is sent). By
+   * connector + appUserId, Helix uses the newest of the user's connections
+   * whose grant covers `options.scope` (a read grant and a later write grant
+   * can both be live; a read request gets a read-only token).
    */
-  getToken(target: TokenTarget, options?: TokenOptions): Promise<UpstreamToken>;
+  getToken(target: TokenTarget, options: TokenOptions): Promise<UpstreamToken>;
   revoke(connectionId: string): Promise<RevokeResult>;
   /**
    * Revokes connections named like a token target: one by id, or every active
@@ -385,7 +408,7 @@ export function createConnectionsClient(options: ConnectionsClientOptions): Conn
   /** The signed claims naming a connector's connection for one user. */
   const userClaims = (target: { connector: string; label?: string | undefined } & AppUser): Record<string, unknown> => ({
     connector: target.connector,
-    appUserId: appUserIdOf(target),
+    ...personClaims(appUserIdOf(target)),
     ...(target.label === undefined ? {} : { label: target.label }),
   });
 
@@ -396,7 +419,10 @@ export function createConnectionsClient(options: ConnectionsClientOptions): Conn
         CONNECTION_REQUEST_TYP,
         collectionUrl,
       );
-      return (await call(collectionUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ request }) })) as ConnectResult;
+      const body = await call(collectionUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ request }) });
+      const answer = (body !== null && typeof body === 'object' && !Array.isArray(body) ? body : {}) as { outcome?: ConnectOutcome };
+      // A Helix from before connect outcomes answers a new link with no outcome.
+      return (answer.outcome === undefined ? { ...answer, outcome: ConnectOutcomes.LINK_CREATED } : answer) as ConnectResult;
     },
 
     async status(connectionId) {
@@ -405,7 +431,10 @@ export function createConnectionsClient(options: ConnectionsClientOptions): Conn
     },
 
     async list(appUserId, listOptions = {}) {
-      const claims = { appUserId: appUserIdOf({ appUserId }), ...(listOptions.connector === undefined ? {} : { connector: listOptions.connector }) };
+      const claims = {
+        ...personClaims(appUserIdOf({ appUserId, userRef: listOptions.userRef })),
+        ...(listOptions.connector === undefined ? {} : { connector: listOptions.connector }),
+      };
       const body = (await call(collectionUrl, { method: 'GET', headers: { [SIGNED_REQUEST_HEADER]: await sign(claims, CONNECTION_READ_TYP, collectionUrl) } })) as {
         connections: Connection[];
       };
@@ -429,7 +458,12 @@ export function createConnectionsClient(options: ConnectionsClientOptions): Conn
       }
     },
 
-    async getToken(target, tokenOptions = {}) {
+    async getToken(target, tokenOptions) {
+      // A token always names its scope; Helix refuses a request without one, so none is sent.
+      const scope: unknown = (tokenOptions as Partial<TokenOptions> | undefined)?.scope;
+      if (!Array.isArray(scope) || scope.length === 0 || !scope.every((entry) => typeof entry === 'string' && entry.trim().length > 0)) {
+        throw new ConnectionFlowError(ConnectionReasons.SCOPE_REQUIRED, 'Name the scope, e.g. repo:read:owner/repo', 400);
+      }
       // By connection id with no resource named, none is sent: Helix knows the connection's connector and uses its resource.
       const resource = tokenOptions.resource ?? ('connector' in target ? CONNECTOR_RESOURCES[target.connector] : undefined);
       if (!resource && 'connector' in target) throw new ConnectionFlowError(ConnectionReasons.RESOURCE_REQUIRED, 'Name the resource the token is for', 400);
@@ -447,12 +481,15 @@ export function createConnectionsClient(options: ConnectionsClientOptions): Conn
         requested_token_type: ACCESS_TOKEN_TYPE,
       });
       if (resource) form.set('resource', resource);
-      if (tokenOptions.scope && tokenOptions.scope.length > 0) form.set('scope', tokenOptions.scope.join(' '));
+      form.set('scope', tokenOptions.scope.join(' '));
       const body = (await call(`${base}/v1/token`, {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
         body: form.toString(),
-      })) as { access_token: string; expires_in?: number; scope?: string };
+      })) as { access_token?: unknown; expires_in?: number; scope?: string } | undefined;
+      if (typeof body?.access_token !== 'string' || body.access_token.length === 0) {
+        throw new ConnectionFlowError(ConnectionReasons.REFUSED, 'Helix answered the token request without an access token', 502);
+      }
       return {
         accessToken: body.access_token,
         tokenType: 'Bearer',
@@ -483,11 +520,11 @@ export function createConnectionsClient(options: ConnectionsClientOptions): Conn
  * OpenAI tool definitions, or a LangChain tool.
  */
 export interface ConnectionTool {
-  name: 'list_connections' | 'disconnect_connection';
+  name: 'list_connections' | 'disconnect_connection' | 'request_connection';
   description: string;
   inputSchema: {
     type: 'object';
-    properties: Record<string, { type: 'string'; description: string }>;
+    properties: Record<string, { type: 'string'; description: string; enum?: string[] }>;
     required: string[];
     additionalProperties: false;
   };
@@ -530,10 +567,21 @@ const refused = (error: unknown): { ok: false; error: string; message: string; f
   throw error;
 };
 
+/** What `request_connection` answers: the link to show the user, or already connected. Never a token. */
+export type RequestConnectionAnswer =
+  | { ok: true; status: 'link'; authorizationUrl: string; expiresAt: string; connectionId: string }
+  | { ok: true; status: 'already_connected'; connectionId: string }
+  | { ok: false; error: string; message: string; fixUrl?: string };
+
 /**
- * Two chat tools over `client` for one user: `list_connections` (what the user
- * has linked through this agent) and `disconnect_connection` (unlink one; Helix
- * revokes the grant and the upstream token). Pass them to the agent's LLM.
+ * Three chat tools over `client` for one user, in this order:
+ * `list_connections` (what the user has linked through this agent),
+ * `disconnect_connection` (unlink one; Helix revokes the grant and the
+ * upstream token) and `request_connection` (connect the user's GitHub for one
+ * repository: a link to show them, or already connected). Pass them to the
+ * agent's LLM. No tool ever returns a token: when the agent acts, it gets one
+ * with `getToken`, naming the scope (`repoScope(access, repository)`, the
+ * same the tool asked for).
  */
 export function tools(client: ConnectionsClient, options: ConnectionToolsOptions): ConnectionTool[] {
   const appUserId = appUserIdOf(options);
@@ -591,6 +639,34 @@ export function tools(client: ConnectionsClient, options: ConnectionToolsOptions
           }
           const { connection, connections, upstreamRevoked } = await client.disconnect({ connector, appUserId, ...(label === undefined ? {} : { label }) });
           return { ok: true, disconnected: (connections ?? [connection]).map(toolConnection), upstreamRevoked };
+        } catch (error) {
+          return refused(error);
+        }
+      },
+    },
+    {
+      name: 'request_connection',
+      description:
+        'Connect the user\'s GitHub to this agent through Helix for one repository: read (clone, fetch) or write (also push). Ask for write only when you need to push. ' +
+        'When the answer has status "link", show authorizationUrl to the user, ask them to open it, approve on Helix and sign in at GitHub, and wait for them to say they are done before you use the repository; the link stops working at expiresAt. ' +
+        'When the answer has status "already_connected", the user already connected it: carry on, there is nothing for them to do.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          repository: { type: 'string', description: 'The GitHub repository, as owner/repo (e.g. "acme/api").' },
+          access: { type: 'string', enum: ['read', 'write'], description: '"read" to clone and fetch, "write" to also push.' },
+        },
+        required: ['repository', 'access'],
+        additionalProperties: false,
+      },
+      async execute(input): Promise<RequestConnectionAnswer> {
+        const access = optionalText(input, 'access');
+        if (access !== 'read' && access !== 'write') return { ok: false, error: 'invalid_request', message: 'access is "read" or "write"' };
+        try {
+          const scope = repoScope(access, optionalText(input, 'repository') ?? '');
+          const started = await client.connect({ connector: 'github-app', scopes: [scope], appUserId });
+          if (started.outcome === ConnectOutcomes.ALREADY_CONNECTED) return { ok: true, status: 'already_connected', connectionId: started.connection.id };
+          return { ok: true, status: 'link', authorizationUrl: started.authorizationUrl, expiresAt: started.expiresAt, connectionId: started.connection.id };
         } catch (error) {
           return refused(error);
         }

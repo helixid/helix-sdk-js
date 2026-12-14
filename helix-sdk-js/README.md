@@ -160,7 +160,8 @@ agent's key), both from the console.
 doesn't create an account for them, it only remembers which GitHub account
 they linked. A connection is that link: one person, through your agent, to
 one GitHub account, with the access they approved. (`userRef`, its earlier
-name, still works.)
+name, still works. The SDK signs `userRef` with the same value next to
+`appUserId`, so a Helix server from before `appUserId` reads the user too.)
 
 ```ts
 import { HelixCustodialSigner, kyaos } from '@helixid/sdk-js';
@@ -180,7 +181,7 @@ else console.log(`Open ${started.authorizationUrl} to connect your GitHub`);
 //    Already connected, it returns at once.
 const connection = await connections.waitUntilActive(started);
 
-// 3. Get a token each time you need one. Don't store it.
+// 3. Get a token each time you need one, naming its scope. Don't store it.
 const { accessToken } = await connections.getToken({ connection: connection.id }, { scope: [scope] });
 
 // 4. Use it. GitHub refuses anything outside octo-org/website, read only.
@@ -188,6 +189,12 @@ const readme = await fetch('https://api.github.com/repos/octo-org/website/readme
   headers: { authorization: `Bearer ${accessToken}`, accept: 'application/vnd.github.raw' },
 });
 ```
+
+**A token names its scope.** `getToken` needs `scope` (for example
+`[repoScope('read', 'acme/api')]`). Without one it throws
+`ConnectionFlowError` with reason `scope_required` ("Name the scope, e.g.
+repo:read:owner/repo") and sends nothing; Helix refuses a token request
+without a scope too.
 
 **What `connect` answers.** `outcome` is one of:
 
@@ -239,7 +246,10 @@ Get one token per action, and never reuse it.
 `kyaos.connections.gitEnv(token)` returns the environment for both: a
 per-command `http.https://github.com/.extraheader` through
 `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_0` / `GIT_CONFIG_VALUE_0`, and
-`GH_TOKEN`. Merge it over your own environment for one command:
+`GH_TOKEN`. Merge it over your own environment for one command. It sets
+`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` and `GIT_CONFIG_VALUE_0`, so if your
+environment already passes git config through those variables, the merge
+replaces them.
 
 ```ts
 import { execFileSync } from 'node:child_process';
@@ -254,14 +264,27 @@ A runnable starter (under 50 lines) is in
 [`examples/connect-github`](https://github.com/helixid/helix-sdk-js/tree/main/examples/connect-github).
 
 **Chat agents.** `kyaos.connections.tools(connections, { appUserId })` gives
-two ready-made tools for the agent's model: `list_connections` and
-`disconnect_connection`. With them, a user can say "disconnect my GitHub". A
-refusal comes back to the model with its `fixUrl`.
+three ready-made tools for the agent's model: `list_connections`,
+`disconnect_connection` and `request_connection`. With them, a user can say
+"connect my GitHub for acme/api" or "disconnect my GitHub". A refusal comes
+back to the model as `{ ok: false, error, message, fixUrl? }`.
+
+`request_connection` takes `{ repository: 'owner/repo', access: 'read' | 'write' }`
+and calls `connect` for the `github-app` connector. It answers with the link
+for the user, or with "already connected". It never returns a token:
+
+```ts
+{ ok: true, status: 'link', authorizationUrl, expiresAt, connectionId } // link_created or link_reused
+{ ok: true, status: 'already_connected', connectionId }
+```
+
+Its description tells the model to show the link to the user and wait for
+them, and that `already_connected` means carry on.
 
 **From the command line.** `helix connect github --repo acme/api --access read --app-user-id u_42`
 (in `@helixid/cli`) checks a connection end to end with no code. It prints
 the link or "already connected", waits for the user, makes one harmless
-GitHub call with a token, and prints success or Helix's refusal with its fix
+GitHub call with a read-only token (also for `--access write`), and prints success or Helix's refusal with its fix
 link. It never prints the token. `helix connections list` and
 `helix connections disconnect` do the rest.
 
@@ -275,6 +298,33 @@ validated. The limit is 1 MiB by default: a hosted card is about 3 KB and a
 status list about 1 KB. Change it for the process with
 `setMaxDocumentBytes(bytes)`; `kyaos.verifier.createStatusListFetcher` and
 the status list readers also take `maxDocumentBytes`.
+
+When the SDK fetches a document itself (the status list fetcher, Entity Cards
+and DID documents), it measures the raw body before parsing it: a declared
+`content-length` over the limit is refused before the body is read, and a
+body is read only up to the limit. A fetch you pass in that answers with
+`text()` or a streamed `body`, as `fetch` does, is measured the same way; one
+with only `json()` is measured once parsed.
+
+## Upgrading to 4.0.0
+
+4.0.0 goes with the GitHub connection work and needs a Helix server with it.
+What changes for existing code:
+
+- `kyaos.connections.getToken(target, { scope })`: `scope` is required. A
+  call without it throws `scope_required` and sends nothing. Name the scope
+  the action needs, e.g. `{ scope: [repoScope('read', 'acme/api')] }`.
+- `getToken` throws `connection_refused` (HTTP 502) when Helix answers with no
+  access token, where it returned an `accessToken` of `undefined`.
+- `connect` answers by `outcome` (`link_created`, `link_reused`,
+  `already_connected`); `already_connected` has no `authorizationUrl`.
+- `appUserId` replaces `userRef` and `forUser` (both still work as aliases).
+- `kyaos.connections.tools` returns a third tool, `request_connection`, after
+  `list_connections` and `disconnect_connection`.
+- The `github` entry is gone from `CONNECTOR_RESOURCES`: GitHub is
+  `github-app`.
+- zod 4 instead of zod 3: the zod schemas the package exports are zod 4
+  schemas.
 
 ## Architecture
 

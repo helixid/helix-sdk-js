@@ -89,3 +89,64 @@ export function isDocumentTooLarge(value: unknown, override?: number | undefined
 export function documentTooLargeMessage(what: string, override?: number | undefined): string {
   return `${what} is larger than ${documentLimit(override)} bytes, the most read`;
 }
+
+/** Thrown by {@link readJsonDocument} for a body over the limit; each caller turns it into its own refusal. */
+export class DocumentTooLargeError extends Error {
+  constructor(message = 'the document is larger than the size limit') {
+    super(message);
+    this.name = 'DocumentTooLargeError';
+  }
+}
+
+/** The parts of a fetch answer {@link readJsonDocument} reads: a `fetch` `Response` has them all; a test stand-in may have only `json()`. */
+export interface JsonDocumentResponse {
+  json(): Promise<unknown>;
+  text?: (() => Promise<string>) | undefined;
+  headers?: { get(name: string): string | null } | undefined;
+  body?: unknown;
+}
+
+function isByteStream(value: unknown): value is ReadableStream<Uint8Array> {
+  return typeof (value as { getReader?: unknown } | null | undefined)?.getReader === 'function';
+}
+
+/**
+ * Reads a fetched JSON document, measuring its raw body against the limit
+ * (the call's own, else the process-wide one) before it is parsed: a declared
+ * `content-length` over the limit is refused before the body is read, a
+ * streamed body is read only up to just past the limit, and a body read as
+ * text is measured in UTF-8 bytes. Throws {@link DocumentTooLargeError} for a
+ * body over the limit, and what `JSON.parse` throws for one that is not JSON.
+ * An answer with only `json()` is measured once parsed.
+ */
+export async function readJsonDocument(response: JsonDocumentResponse, override?: number | undefined): Promise<unknown> {
+  const limit = documentLimit(override);
+  const declared = response.headers?.get('content-length');
+  if (declared !== null && declared !== undefined && /^\d+$/.test(declared.trim()) && Number(declared) > limit) throw new DocumentTooLargeError();
+  let text: string;
+  if (isByteStream(response.body)) {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        // Stop the download; a stream that fails to cancel changes nothing here.
+        await Promise.allSettled([reader.cancel()]);
+        throw new DocumentTooLargeError();
+      }
+      chunks.push(value);
+    }
+    text = Buffer.concat(chunks).toString('utf8');
+  } else if (typeof response.text === 'function') {
+    text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > limit) throw new DocumentTooLargeError();
+  } else {
+    const value = await response.json();
+    if (isDocumentTooLarge(value, override)) throw new DocumentTooLargeError();
+    return value;
+  }
+  return JSON.parse(text) as unknown;
+}

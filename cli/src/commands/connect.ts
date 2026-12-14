@@ -65,6 +65,13 @@ async function clientFor(apiUrl: string | undefined, deps: ConnectDeps): Promise
   });
 }
 
+/** `--timeout`: a whole number of seconds above 0; anything else (`abc`, `-5`, `1.5`) is refused. */
+export function parseTimeoutSeconds(value: string): number {
+  const seconds = /^\s*\d+\s*$/.test(value) ? Number(value) : Number.NaN;
+  if (!Number.isSafeInteger(seconds) || seconds < 1) throw new Error(`--timeout is a whole number of seconds above 0, not "${value}"`);
+  return seconds;
+}
+
 /** A refusal as the user reads it: Helix's message and code, and the console page that fixes it. */
 export function describeRefusal(error: unknown): string {
   if (error instanceof kyaos.connections.ConnectionFlowError) {
@@ -109,8 +116,9 @@ export interface ConnectRun {
 /**
  * `helix connect github --repo acme/api --access read --app-user-id u_42`:
  * asks Helix for the connection, prints the consent link (or "already
- * connected"), waits for the user, gets a token and makes one read-only
- * GitHub call with it (the repository's metadata). Prints success, or the
+ * connected"), waits for the user, gets a read-only token (also for
+ * `--access write`) and makes one GitHub call with it (the repository's
+ * metadata). Prints success, or the
  * exact refusal with its fix link. Never prints the token.
  */
 export async function runConnect(options: ConnectOptions, deps: ConnectDeps = {}): Promise<ConnectRun> {
@@ -120,6 +128,10 @@ export async function runConnect(options: ConnectOptions, deps: ConnectDeps = {}
   const access = options.access ?? 'read';
   if (access !== 'read' && access !== 'write') throw new Error(`--access is read or write, not "${access}"`);
   const scope = kyaos.connections.repoScope(access, options.repo);
+  // The check is one GET: a read-only token is enough, whatever access the connection has.
+  const readScope = kyaos.connections.repoScope('read', options.repo);
+  const timeout = options.timeout ?? 600;
+  if (!Number.isSafeInteger(timeout) || timeout < 1) throw new Error(`--timeout is a whole number of seconds above 0, not "${String(timeout)}"`);
   const what = access === 'write' ? `read and write ${options.repo}` : `read ${options.repo}`;
   const client = await clientFor(options.apiUrl, deps);
 
@@ -139,12 +151,12 @@ export async function runConnect(options: ConnectOptions, deps: ConnectDeps = {}
     log(`  ${started.authorizationUrl}`);
     log('Waiting for the user to approve on Helix and sign in at GitHub...');
   }
-  const connection = await refusing(() => client.waitUntilActive(started, { timeoutMs: (options.timeout ?? 600) * 1000 }));
+  const connection = await refusing(() => client.waitUntilActive(started, { timeoutMs: timeout * 1000 }));
   const account = connection.account?.login ?? connection.account?.id ?? 'the GitHub account';
   if (started.outcome !== 'already_connected') log(`Connected: ${account}.`);
 
-  // One token for one call, never printed or kept.
-  const { accessToken } = await refusing(() => client.getToken({ connection: connection.id }, { scope: [scope] }));
+  // One read-only token for one GET, never printed or kept.
+  const { accessToken } = await refusing(() => client.getToken({ connection: connection.id }, { scope: [readScope] }));
   const githubFetch: GitHubFetch = deps.githubFetch ?? ((url, init): ReturnType<GitHubFetch> => globalThis.fetch(url, init));
   const url = `https://api.github.com/repos/${options.repo}`;
   const answer = await githubFetch(url, {
@@ -156,7 +168,7 @@ export async function runConnect(options: ConnectOptions, deps: ConnectDeps = {}
   }
   const repository = (await answer.json().catch(() => undefined)) as { full_name?: unknown } | undefined;
   const name = typeof repository?.full_name === 'string' ? repository.full_name : options.repo;
-  log(chalk.green(`✓ The connection works: GitHub answered for ${name} with a token Helix minted for ${account} (${scope}).`));
+  log(chalk.green(`✓ The connection works: GitHub answered for ${name} with a read-only token Helix minted for ${account} (${readScope}).`));
   return { outcome: started.outcome, connection, github: { status: answer.status, repository: name } };
 }
 

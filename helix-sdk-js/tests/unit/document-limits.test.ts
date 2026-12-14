@@ -5,7 +5,7 @@
 //    http://www.apache.org/licenses/LICENSE-2.0
 
 // The size limit on documents from outside, checked before any validation.
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_MAX_DOCUMENT_BYTES,
   getMaxDocumentBytes,
@@ -15,7 +15,9 @@ import {
   validateEntityCard,
   InvalidJWTError,
 } from '../../src/index.js';
-import { documentBytes, documentLimit, documentTooLargeMessage } from '../../src/core/document-limits.js';
+import { DocumentTooLargeError, documentBytes, documentLimit, documentTooLargeMessage, readJsonDocument } from '../../src/core/document-limits.js';
+import { fetchEntityCard, resolveEntityCard } from '../../src/core/entity-card.js';
+import { createDidResolver } from '../../src/core/kyaos/verifier/resolve.js';
 import { decodeJWTUnsafe, verifyJWT } from '../../src/core/jwt.js';
 import { generateKeyPair } from '../../src/core/keys.js';
 import { readJwsHeader, verifier, verifyJws } from '../../src/core/kyaos/index.js';
@@ -121,5 +123,90 @@ describe('document size limit', () => {
   it('refuses an oversized audit event before the schema runs', () => {
     setMaxDocumentBytes(1000);
     expect(validateAuditEvent(big(2000))).toEqual({ ok: false, issues: [{ path: '', message: 'the event is larger than 1000 bytes, the most read' }] });
+  });
+});
+
+/** JSON text of `bytes` bytes or more whose parsed value is tiny: the padding is whitespace. */
+const padded = (value: unknown, bytes: number): string => `${JSON.stringify(value)}${' '.repeat(bytes)}`;
+
+/** A fetch answer whose raw body is `text`; `json()` is a spy that must not be needed. */
+const answer = (text: string, extra: Record<string, unknown> = {}) => ({ ok: true, status: 200, json: vi.fn(async () => JSON.parse(text) as unknown), text: async () => text, ...extra });
+
+describe('document size limit on the raw body, before parsing', () => {
+  it('readJsonDocument measures a declared length, a stream, or the text before parsing; a json()-only answer once parsed', async () => {
+    expect(await readJsonDocument(new Response('{"a":1}'), 100)).toEqual({ a: 1 });
+    // A declared content-length over the limit: refused before the body is read.
+    const unread = { ...answer('{}'), headers: new Headers({ 'content-length': '5000' }), text: vi.fn() };
+    await expect(readJsonDocument(unread, 1000)).rejects.toBeInstanceOf(DocumentTooLargeError);
+    expect(unread.text).not.toHaveBeenCalled();
+    // A streamed body is read only up to just past the limit, then cancelled.
+    const chunks = [new Uint8Array(600).fill(32), new Uint8Array(600).fill(32), new Uint8Array(600).fill(32)];
+    let pulled = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const next = chunks[pulled++];
+        if (next === undefined) controller.close();
+        else controller.enqueue(next);
+      },
+    });
+    await expect(readJsonDocument(new Response(stream), 1000)).rejects.toBeInstanceOf(DocumentTooLargeError);
+    expect(pulled).toBeLessThanOrEqual(3);
+    await expect(readJsonDocument(new Response(padded({ a: 1 }, 2000)), 1000)).rejects.toThrow('the document is larger than the size limit');
+    // Text measured in UTF-8 bytes: 400 three-byte characters are 1200 bytes.
+    const text = answer(`"${'€'.repeat(400)}"`);
+    await expect(readJsonDocument(text, 1000)).rejects.toBeInstanceOf(DocumentTooLargeError);
+    expect(text.json).not.toHaveBeenCalled();
+    expect(await readJsonDocument(answer(padded({ a: 1 }, 10)), 1000)).toEqual({ a: 1 });
+    // Only json(): measured once parsed.
+    await expect(readJsonDocument({ json: async () => big(2000) }, 1000)).rejects.toBeInstanceOf(DocumentTooLargeError);
+    expect(await readJsonDocument({ json: async () => ({ a: 1 }) }, 1000)).toEqual({ a: 1 });
+    // The process-wide limit when the call gives none; a body that is not JSON throws as JSON.parse does.
+    setMaxDocumentBytes(1000);
+    await expect(readJsonDocument(answer(padded({}, 2000)))).rejects.toBeInstanceOf(DocumentTooLargeError);
+    await expect(readJsonDocument(answer('not json'))).rejects.toBeInstanceOf(SyntaxError);
+    expect(new DocumentTooLargeError('x').name).toBe('DocumentTooLargeError');
+  });
+
+  it('createStatusListFetcher refuses a raw list over the limit as malformed without parsing it', async () => {
+    const resolveDid = async (): Promise<undefined> => undefined;
+    const list = { type: ['VerifiableCredential', 'BitstringStatusListCredential'], credentialSubject: { type: 'BitstringStatusList', encodedList: 'H4sIAAAAAAAAA' } };
+    const served = answer(padded(list, 2000));
+    const fetchStatusList = verifier.createStatusListFetcher({ fetch: async () => served, resolveDid, maxDocumentBytes: 1000 });
+    await expect(fetchStatusList('https://lists.example/1')).rejects.toMatchObject({ name: 'StatusListError', code: 'status_list_malformed', message: 'the status list is larger than 1000 bytes, the most read' });
+    expect(served.json).not.toHaveBeenCalled();
+    // The process-wide limit when the fetcher gives none.
+    setMaxDocumentBytes(1000);
+    await expect(verifier.createStatusListFetcher({ fetch: async () => answer(padded(list, 2000)), resolveDid })('https://lists.example/1')).rejects.toMatchObject({
+      code: 'status_list_malformed',
+      message: 'the status list is larger than 1000 bytes, the most read',
+    });
+    // A body under the limit that is not JSON stays status_unavailable.
+    await expect(verifier.createStatusListFetcher({ fetch: async () => answer('<html>'), resolveDid })('https://lists.example/1')).rejects.toMatchObject({ code: 'status_unavailable' });
+  });
+
+  it('card and DID document fetches refuse a raw body over the limit without parsing it', async () => {
+    setMaxDocumentBytes(1000);
+    const card = { id: 'did:web:agents.example', entityType: 'agent', name: 'A' };
+    const served = answer(padded(card, 2000));
+    await expect(fetchEntityCard('https://agents.example/card.json', { fetch: async () => served })).rejects.toMatchObject({
+      reason: 'card_unavailable',
+      message: 'card at https://agents.example/card.json: the card is larger than 1000 bytes, the most read',
+    });
+    expect(served.json).not.toHaveBeenCalled();
+    await expect(resolveEntityCard('did:web:agents.example', { fetch: async () => answer(padded({ id: 'did:web:agents.example' }, 2000)) })).rejects.toMatchObject({
+      reason: 'did_document_unavailable',
+      message: 'did_document at https://agents.example/.well-known/did.json: the did document is larger than 1000 bytes, the most read',
+    });
+    // Under the limit, the same padded card reads as before.
+    setMaxDocumentBytes(undefined);
+    expect((await fetchEntityCard('https://agents.example/card.json', { fetch: async () => answer(padded(card, 2000)) })).card).toEqual(card);
+
+    // The did:web resolver: a document over the limit resolves to null, never parsed.
+    setMaxDocumentBytes(1000);
+    const document = answer(padded({ id: 'did:web:agents.example' }, 2000));
+    expect(await createDidResolver({ fetch: async () => document })('did:web:agents.example')).toBeNull();
+    expect(document.json).not.toHaveBeenCalled();
+    expect(await createDidResolver({ fetch: async () => answer(padded({ id: 'did:web:agents.example' }, 10)) })('did:web:agents.example')).toMatchObject({ id: 'did:web:agents.example' });
+    await expect(createDidResolver({ fetch: async () => answer('not json') })('did:web:agents.example')).rejects.toBeInstanceOf(SyntaxError);
   });
 });

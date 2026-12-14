@@ -158,8 +158,9 @@ helix connect github --repo acme/api --access read --app-user-id u_42
 2. It prints the consent link, or "already connected" when an active
    connection already covers it (a second run asks the person for nothing).
 3. It waits while the person approves on Helix and signs in at GitHub.
-4. It gets a token and makes one harmless GitHub call with it (it reads the
-   repository's metadata).
+4. It gets a read-only token and makes one harmless GitHub call with it (it
+   reads the repository's metadata). With `--access write` the connection is
+   for read and write, but the check still asks for a read-only token.
 5. It prints success, or Helix's exact refusal with the console link that
    fixes it (for example the agent's Connectors section when its base visa
    lacks `github:repo:write`).
@@ -174,7 +175,7 @@ GitHub connects through Helix's GitHub App, with the permissions contents
 
 Other options: `--label` (which of the person's GitHub accounts),
 `--return-url` (one of the agent's allowed return URLs), `--timeout <seconds>`
-(default 600) and `--api-url` (default `HELIX_API_URL`, else
+(a whole number of seconds above 0, default 600; anything else is refused) and `--api-url` (default `HELIX_API_URL`, else
 `https://api.helixid.dev`). An agent that holds its own key sets
 `HELIX_SIGNING_KEY` in place of `HELIX_API_KEY`.
 

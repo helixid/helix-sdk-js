@@ -1,9 +1,9 @@
-import { Command } from 'commander';
+import { Command, InvalidArgumentError } from 'commander';
 import { runAgentOnboard } from './commands/agent.js';
 import { runDidCreate } from './commands/did.js';
 import { runIssuerInit } from './commands/issuer.js';
 import { runCustodyTake, runInit } from './commands/init.js';
-import { DEFAULT_CONNECT_API_URL, runConnect, runConnectionsDisconnect, runConnectionsList } from './commands/connect.js';
+import { DEFAULT_CONNECT_API_URL, parseTimeoutSeconds, runConnect, runConnectionsDisconnect, runConnectionsList } from './commands/connect.js';
 import { runRevoke } from './commands/revoke.js';
 import { runStatusListCreate } from './commands/status-list.js';
 import { runVcIssue } from './commands/vc.js';
@@ -193,11 +193,18 @@ export function createProgram(): Command {
       });
     });
 
+  const timeoutOption = (value: string): number => {
+    try {
+      return parseTimeoutSeconds(value);
+    } catch (error) {
+      throw new InvalidArgumentError((error as Error).message);
+    }
+  };
   // connect, connections <subcommands>: run as the agent (HELIX_AGENT_DID with HELIX_API_KEY, or HELIX_SIGNING_KEY).
   const connectApiUrl = process.env.HELIX_API_URL ?? DEFAULT_CONNECT_API_URL;
   program
     .command('connect')
-    .description('Check a GitHub connection end to end: print the consent link (or "already connected"), wait for the user, then make one read-only GitHub call with a token (never printed)')
+    .description('Check a GitHub connection end to end: print the consent link (or "already connected"), wait for the user, then make one GitHub call with a read-only token (never printed)')
     .argument('<connector>', 'github (Helix\'s GitHub App)')
     .requiredOption('--repo <owner/repo>', 'The repository to ask for')
     .option('--access <level>', 'read, or write (read and write)', 'read')
@@ -205,7 +212,7 @@ export function createProgram(): Command {
     .option('--label <label>', 'Which of the person\'s GitHub accounts, when they link several')
     .option('--return-url <url>', "Where Helix sends the person afterwards: one of the agent's allowed return URLs")
     .option('--api-url <url>', 'Helix API base URL', connectApiUrl)
-    .option('--timeout <seconds>', 'How long to wait for the person', (value) => Number.parseInt(value, 10), 600)
+    .option('--timeout <seconds>', 'How long to wait for the person, in whole seconds', timeoutOption, 600)
     .action(async (connector: string, options) => {
       await runConnect({
         connector,
