@@ -29,6 +29,13 @@ const mint = (options: Partial<verifier.SignRequestProofOptions> = {}): Promise<
 const run = async (proof: unknown, overrides: Partial<verifier.RequestProofSeams> = {}, options: Partial<verifier.RequestProofOptions> = {}, req: verifier.ProofRequest | undefined = request) =>
   verifier.verifyRequestProof(proof, req, seams(overrides), { expectedAudience: AUDIENCE, ...options });
 
+// Breaks a compact JWS's signature: its first character becomes another one, so the bytes always change.
+// (Overwriting the end with "AA" changed nothing when the signature already ended in "AA": 1 run in 256.)
+const breakSignature = (jws: string): string => {
+  const at = jws.lastIndexOf('.') + 1;
+  return `${jws.slice(0, at)}${jws[at] === 'A' ? 'B' : 'A'}${jws.slice(at + 1)}`;
+};
+
 describe('verifyRequestProof', () => {
   it('accepts a good proof with its DID, L3-minus and the parsed proof', async () => {
     const proof = await mint();
@@ -64,7 +71,7 @@ describe('verifyRequestProof', () => {
     expect((await run(await mint({ ttlSeconds: 61, now: NOW - 200_000 }))).reasons).toEqual(['ttl_too_long', 'expired']);
     expect((await run(proof, { nonceStore: { insert: async () => false } })).reasons).toEqual(['nonce_replayed']);
     expect((await run(proof, { nonceStore: { insert: async () => { throw new Error('redis down'); } } })).reasons).toEqual(['nonce_store_unavailable']);
-    expect((await run({ ...proof, jws: proof.jws.replace(/..$/, 'AA') })).reasons).toEqual(['invalid_signature']);
+    expect((await run({ ...proof, jws: breakSignature(proof.jws) })).reasons).toEqual(['invalid_signature']);
   });
 
   it('keeps the nonce until expires + skew + 1 s, for the proof\'s did', async () => {
