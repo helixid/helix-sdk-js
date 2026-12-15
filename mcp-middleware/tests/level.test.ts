@@ -21,6 +21,13 @@ import { fixtureSigner, fixtureVerifier, haveVerifierFixtures, loadCases, loadEn
 
 const SERVICE = 'did:web:orders.helix.test';
 
+// Breaks a compact JWS's signature: its first character becomes another one, so the bytes always change.
+// (Overwriting the end with "AA" changed nothing when the signature already ended in "AA": 1 run in 256.)
+const breakSignature = (jws: string): string => {
+  const at = jws.lastIndexOf('.') + 1;
+  return `${jws.slice(0, at)}${jws[at] === 'A' ? 'B' : 'A'}${jws.slice(at + 1)}`;
+};
+
 describe('level policy helpers', () => {
   it('orders the levels, with L3-minus meeting L3 only when the policy says so', () => {
     expect(DEFAULT_MINIMUM_LEVEL).toBe('L3');
@@ -89,7 +96,7 @@ describe('verifyRequestProof (§11.2 order, through the local verifier)', () => 
     const verifier = verifierOf();
     const tamper = (meta: Record<string, unknown>): Record<string, unknown> => {
       const proof = meta['org.kya-os/request-proof'] as { jws: string };
-      return { 'org.kya-os/request-proof': { ...proof, jws: `${proof.jws.slice(0, -2)}AA` } };
+      return { 'org.kya-os/request-proof': { ...proof, jws: breakSignature(proof.jws) } };
     };
     // Audience (step 5) before the signature (step 9).
     expect((await verifyRequestProof(verifier, { ...call, _meta: tamper(await proofMeta(agent.signer, 'did:web:other', call)) })).reasons).toEqual(['audience_mismatch']);
