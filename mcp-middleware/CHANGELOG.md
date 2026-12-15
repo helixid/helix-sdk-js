@@ -1,5 +1,13 @@
 # @helixid/mcp-middleware
 
+## 3.0.1
+
+### Patch Changes
+
+- Updated dependencies [056c5a4]
+- Updated dependencies [48ffde2]
+  - @helixid/sdk-js@4.0.0
+
 ## 3.0.0
 
 ### Major Changes
