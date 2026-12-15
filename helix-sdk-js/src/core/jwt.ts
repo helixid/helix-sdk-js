@@ -2,6 +2,7 @@ import { utf8ToBytes } from '@noble/hashes/utils';
 import { HelixJWTPayloadSchema, type HelixJWTPayload } from './schemas/jwt.js';
 import { InvalidJWTError, JWTExpiredError } from './HelixError.js';
 import { signData, verifySignature } from './keys.js';
+import { documentTooLargeMessage, isDocumentTooLarge } from './document-limits.js';
 
 const JWT_HEADER = { alg: 'EdDSA', typ: 'JWT', crv: 'Ed25519' } as const;
 
@@ -27,6 +28,8 @@ function parseJsonPart(part: string, label: string): unknown {
 }
 
 function splitToken(token: string): [string, string, string] {
+  // Bounded before anything is decoded or validated: an oversized token is refused for its size alone.
+  if (isDocumentTooLarge(token)) throw new InvalidJWTError(documentTooLargeMessage('the JWT'));
   const parts = token.split('.');
   if (parts.length !== 3 || parts.some((part) => part.length === 0)) {
     throw new InvalidJWTError('JWT must contain header, payload, and signature');

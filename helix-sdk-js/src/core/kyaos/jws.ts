@@ -38,6 +38,7 @@
 
 import * as ed25519 from "@noble/ed25519";
 import { InvalidJWSError } from "../HelixError.js";
+import { documentTooLargeMessage, isDocumentTooLarge } from "../document-limits.js";
 import {
   keyValidityProblem,
   proofTime,
@@ -276,6 +277,10 @@ function kidDid(kid: string): string {
 function parseJws(jws: unknown): ParsedJws {
   if (typeof jws !== "string") {
     throw new InvalidJWSError(JwsReasons.MALFORMED, "JWS must be a string");
+  }
+  // Bounded before anything is decoded: an oversized JWS is refused for its size alone.
+  if (isDocumentTooLarge(jws)) {
+    throw new InvalidJWSError(JwsReasons.MALFORMED, documentTooLargeMessage("the JWS"));
   }
   const segments = jws.split(".");
   if (

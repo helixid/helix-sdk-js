@@ -1,0 +1,15 @@
+{
+  "name": "connect-github-starter",
+  "private": true,
+  "description": "Connect a user's GitHub through Helix and clone a repository with the token: @helixid/sdk-js in under 50 lines",
+  "type": "module",
+  "scripts": {
+    "start": "node index.mjs"
+  },
+  "dependencies": {
+    "@helixid/sdk-js": "^4.0.0"
+  },
+  "engines": {
+    "node": ">=20.19.0"
+  }
+}

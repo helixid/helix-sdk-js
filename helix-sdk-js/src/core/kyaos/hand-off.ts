@@ -25,6 +25,7 @@
  * The chain then travels inside the request (`withRequestProof({chain})`).
  */
 
+import { DocumentTooLargeError, readJsonDocument } from '../document-limits.js';
 import { cardEndpointOf } from '../entity-card.js';
 import { HelixCustodialSigner } from '../custody/custodial-signer.js';
 import { signDataIntegrity } from '../custody/reissue.js';
@@ -107,14 +108,20 @@ export function cardDepthLimit(card: unknown, did: string): number | undefined {
   return limits.length === 0 ? undefined : Math.min(...limits);
 }
 
-/** The card a DID's document points to; undefined when it points to none. */
+/** The card a DID's document points to; undefined when it points to none, or the card is not served or is over the document size limit (measured on the raw body). */
 function defaultCardResolver(fetch: HandOffFetch): (did: string) => Promise<unknown> {
   const resolveDid = createDidResolver({ fetch: (url) => fetch(url) as never });
   return async (did) => {
     const endpoint = cardEndpointOf(await resolveDid(did));
     if (endpoint === undefined) return undefined;
     const response = await fetch(endpoint);
-    return response.ok ? response.json() : undefined;
+    if (!response.ok) return undefined;
+    try {
+      return await readJsonDocument(response);
+    } catch (error) {
+      if (error instanceof DocumentTooLargeError) return undefined;
+      throw error;
+    }
   };
 }
 

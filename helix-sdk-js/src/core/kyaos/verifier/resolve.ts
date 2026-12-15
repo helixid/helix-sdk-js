@@ -17,6 +17,7 @@
 import { base64UrlDecodeStrict, verificationMethodToJwk, type Ed25519PublicJwk, type JwsDidDocument, type JwsVerificationMethod } from '../jws.js';
 import { base58btcDecode } from '../../vp-crypto.js';
 import { RotationSequenceGuard } from './rotation.js';
+import { DocumentTooLargeError, readJsonDocument, type JsonDocumentResponse } from '../../document-limits.js';
 
 const ED25519_MULTICODEC = [0xed, 0x01] as const;
 const ED25519_KEY_LENGTH = 32;
@@ -86,7 +87,8 @@ export function didWebDocumentUrl(did: string): string | undefined {
 }
 
 /** The subset of `fetch` the resolver needs; helix-core's SafeFetch fits it. */
-export type JsonFetch = (url: string) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
+/** With `text()` (or a streamed `body`), as `fetch`'s `Response` has, the raw body is measured against the document size limit before it is parsed. */
+export type JsonFetch = (url: string) => Promise<{ ok: boolean; status: number } & JsonDocumentResponse>;
 
 export interface DidResolverOptions {
   /** How documents are fetched; default the global `fetch`. */
@@ -105,7 +107,8 @@ export interface DidResolverOptions {
 /**
  * A `resolveDid` seam: did:key offline, did:web through `fetch`. Resolves
  * to `null` for a DID of another method, a document that cannot be
- * fetched, or one whose `id` is not the DID (a substitution); throws
+ * fetched, one over the document size limit (measured on the raw body,
+ * before it is parsed), or one whose `id` is not the DID (a substitution); throws
  * `StaleDidDocumentError` for a document older than one already seen.
  */
 export function createDidResolver(options: DidResolverOptions = {}): (did: string) => Promise<JwsDidDocument | null> {
@@ -117,7 +120,13 @@ export function createDidResolver(options: DidResolverOptions = {}): (did: strin
     if (url === undefined) return null;
     const response = await doFetch(options.rewriteUrl ? options.rewriteUrl(url) : url);
     if (!response.ok) return null;
-    const document = (await response.json()) as JwsDidDocument;
+    let document: JwsDidDocument;
+    try {
+      document = (await readJsonDocument(response)) as JwsDidDocument;
+    } catch (error) {
+      if (error instanceof DocumentTooLargeError) return null;
+      throw error;
+    }
     if (document === null || typeof document !== 'object' || document.id !== did) return null;
     await guard.assertCurrent(did, document);
     return document;

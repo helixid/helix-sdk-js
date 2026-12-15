@@ -23,7 +23,12 @@
  * for story F-2 (stories rule 24), plus `maxLength`, `minimum` and `maximum`,
  * which the vendored Entity Card schema uses. Mirrored in helix-sdk-py's
  * `credentials.py`.
+ *
+ * A value larger than the document size limit (`document-limits.ts`, 1 MiB
+ * by default) is refused for its size alone, before any keyword is read.
  */
+
+import { documentTooLargeMessage, isDocumentTooLarge } from '../../document-limits.js';
 
 export interface JsonSchema {
   [keyword: string]: unknown;
@@ -267,9 +272,15 @@ function countViolations(root: JsonSchema, schema: JsonSchema, value: unknown): 
   return out.length;
 }
 
-/** Every way `value` breaks `schema`; empty when it conforms. */
-export function validateJsonSchema(schema: JsonSchema, value: unknown): SchemaViolation[] {
+export interface ValidateJsonSchemaOptions {
+  /** The most bytes the value may take as JSON; default the process-wide document size limit (1 MiB). */
+  maxDocumentBytes?: number | undefined;
+}
+
+/** Every way `value` breaks `schema`; empty when it conforms. A value over the size limit is one violation at `$`, and nothing else is read. */
+export function validateJsonSchema(schema: JsonSchema, value: unknown, options: ValidateJsonSchemaOptions = {}): SchemaViolation[] {
   assertSupportedSchema(schema);
+  if (isDocumentTooLarge(value, options.maxDocumentBytes)) return [{ path: '$', message: documentTooLargeMessage('the document', options.maxDocumentBytes) }];
   const out: SchemaViolation[] = [];
   validateAt(schema, schema, value, '$', out);
   return out;

@@ -121,17 +121,17 @@ const result = await kyaos.consent.callWithConsent(
     serviceDid: process.env.TARGET_SERVICE!,
     send,
     resolveDid,                                    // resolves the service's DID document
-    forUser: 'ada',                                // your own label for the user: required once the service asks for consent
+    appUserId: 'u_42',                             // your app's own id for the person: required once the service asks for consent
     onAuthorizationRequired: ({ authorizationUrl }) => console.log(`Open ${authorizationUrl} to allow this`),
   },
 );
 ```
 
 There is no chain file to create or keep. The grant is held in memory per
-user and service, and filed at Helix under `forUser` when the agent picks it
+user and service, and filed at Helix under `appUserId` when the agent picks it
 up. After a restart the SDK reads it back from Helix, under that label, the
 first time the service asks. Calls a service accepts without consent need no
-`forUser`; once a service asks for user consent, a call without one throws
+`appUserId`; once a service asks for user consent, a call without one throws
 `ConsentFlowError` with reason `for_user_required`. A grant is never renewed: when it ends, or the user
 withdraws it, the user is asked again. Pass `waitForUser: false` to get
 `{ status: 'authorization_required', authorizationUrl }` back at once; the
@@ -149,11 +149,19 @@ service API key or a request-proof gate. The agent's base visa must carry
 - `repo:read:owner/repo` is covered by either one.
 - `repo:write:owner/repo` needs `github:repo:write`.
 
-The hosted connector is `github-app` (Helix's GitHub App). It is the only
-connector the hosted service runs.
+GitHub connects through Helix's GitHub App, the `github-app` connector, with
+the permissions contents (read and write) and metadata (read). Every token is
+narrowed to the repositories and access the user allowed.
 
 **Environment.** `HELIX_AGENT_DID` and `HELIX_API_KEY` (Helix holds the
 agent's key), both from the console.
+
+**Who the user is.** `appUserId` is your app's own id for the person. Helix
+doesn't create an account for them, it only remembers which GitHub account
+they linked. A connection is that link: one person, through your agent, to
+one GitHub account, with the access they approved. (`userRef`, its earlier
+name, still works. The SDK signs `userRef` with the same value next to
+`appUserId`, so a Helix server from before `appUserId` reads the user too.)
 
 ```ts
 import { HelixCustodialSigner, kyaos } from '@helixid/sdk-js';
@@ -161,18 +169,20 @@ import { HelixCustodialSigner, kyaos } from '@helixid/sdk-js';
 // Reads HELIX_AGENT_DID and HELIX_API_KEY.
 const signer = new HelixCustodialSigner();
 const connections = kyaos.connections.createConnectionsClient({ helixUrl: 'https://api.helixid.dev', signer });
-const userRef = 'user-42'; // your own id for the user
+const appUserId = 'u_42'; // your app's own id for the person
 const scope = kyaos.connections.repoScope('read', 'octo-org/website');
 
-// 1. Ask. Helix answers with a link for the user.
-const { connection, authorizationUrl } = await connections.connect({ connector: 'github-app', scopes: [scope], userRef });
-console.log(`Open ${authorizationUrl} to connect your GitHub`);
+// 1. Ask. Helix answers with a link for the user, or says they are already connected.
+const started = await connections.connect({ connector: 'github-app', scopes: [scope], appUserId });
+if (started.outcome === 'already_connected') console.log('Already connected');
+else console.log(`Open ${started.authorizationUrl} to connect your GitHub`);
 
 // 2. Wait while the user approves, signs in at GitHub and installs Helix's GitHub App on the repository.
-await connections.waitUntilActive(connection.id);
+//    Already connected, it returns at once.
+const connection = await connections.waitUntilActive(started);
 
-// 3. Get a token each time you need one. Don't store it.
-const { accessToken } = await connections.getToken({ connector: 'github-app', userRef }, { scope: [scope] });
+// 3. Get a token each time you need one, naming its scope. Don't store it.
+const { accessToken } = await connections.getToken({ connection: connection.id }, { scope: [scope] });
 
 // 4. Use it. GitHub refuses anything outside octo-org/website, read only.
 const readme = await fetch('https://api.github.com/repos/octo-org/website/readme', {
@@ -180,11 +190,148 @@ const readme = await fetch('https://api.github.com/repos/octo-org/website/readme
 });
 ```
 
-**Chat agents.** `kyaos.connections.tools(connections, { userRef })` gives
-two ready-made tools for the agent's model: `list_connections` and
-`disconnect_connection`. With them, a user can say "disconnect my GitHub".
+**A token names its scope.** `getToken` needs `scope` (for example
+`[repoScope('read', 'acme/api')]`). Without one it throws
+`ConnectionFlowError` with reason `scope_required` ("Name the scope, e.g.
+repo:read:owner/repo") and sends nothing; Helix refuses a token request
+without a scope too.
+
+**What `connect` answers.** `outcome` is one of:
+
+- `link_created`: a new link. Show `authorizationUrl` to the user.
+- `link_reused`: a link for the same request (connector, user, label, scopes
+  and return URL) is still waiting. You get the same `authorizationUrl` again,
+  so asking twice never sends the user two links.
+- `already_connected`: an active connection already covers everything you
+  asked. There is no link and nothing for the user to do.
+
+A link nobody finishes expires after 10 minutes. Any GitHub token it picked
+up on the way is revoked at GitHub and deleted.
+
+**Read and write also covers read.** A connection the user approved for read
+and write serves read requests too. A read request gets a read-only token.
+
+**Return URL.** Pass `returnUrl` to `connect` to send the user back to your
+app after they approve or decline, with `?connection=<id>&status=active` (or
+`denied`). It must be one of the agent's allowed return URLs, which the
+owner lists in the console on the agent's page. Confirm with
+`connections.status(id)`: don't trust the query string. Without one, poll
+with `waitUntilActive`.
+
+**Refusals.** A refusal is a `ConnectionFlowError` with Helix's code in
+`helixCode`. When the agent's owner can fix it in the console, `fixUrl` links
+there: a missing scope goes to the agent's Connectors section, a revoked
+agent to the agent's page, a revoked connection to Linked accounts, and an
+unverified email to the verify page.
+
+A request the agent's signer could not sign is a `ConnectionFlowError` too,
+and nothing is sent. With a Helix-held key, when Helix refuses to sign (a
+wrong API key, say), the reason is `connection_refused` and `helixCode` is
+the signing API's code, such as `ACCESS_TOKEN_INVALID`. Any other signing
+failure, for example Helix not answering, is reason `signing_failed`. The
+chat tools return both to the model as `{ ok: false, ... }`.
+
+```ts
+try {
+  await connections.getToken({ connection: connection.id }, { scope: [scope] });
+} catch (error) {
+  if (!(error instanceof kyaos.connections.ConnectionFlowError)) throw error;
+  console.error(`Helix refused: ${error.message} (${error.helixCode ?? error.reason})`);
+  if (error.fixUrl) console.error(`Fix it here: ${error.fixUrl}`);
+}
+```
+
+### Use the token with `git` and `gh`
+
+Get one token per action, and never reuse it.
+
+- `git`: pass the token as a per-command HTTP header, never in the remote URL
+  or `.git/config`.
+- `gh`: pass it as `GH_TOKEN`.
+- The GitHub API: send `Authorization: Bearer <token>`.
+
+`kyaos.connections.gitEnv(token)` returns the environment for both: a
+per-command `http.https://github.com/.extraheader` through
+`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_0` / `GIT_CONFIG_VALUE_0`, and
+`GH_TOKEN`. Merge it over your own environment for one command. It sets
+`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` and `GIT_CONFIG_VALUE_0`, so if your
+environment already passes git config through those variables, the merge
+replaces them.
+
+```ts
+import { execFileSync } from 'node:child_process';
+
+const { accessToken } = await connections.getToken({ connection: connection.id }, { scope: [scope] });
+const env = { ...process.env, ...kyaos.connections.gitEnv(accessToken) };
+execFileSync('git', ['clone', 'https://github.com/octo-org/website.git'], { env, stdio: 'inherit' });
+execFileSync('gh', ['pr', 'list', '--repo', 'octo-org/website'], { env, stdio: 'inherit' });
+```
+
+A runnable starter (under 50 lines) is in
+[`examples/connect-github`](https://github.com/helixid/helix-sdk-js/tree/main/examples/connect-github).
+
+**Chat agents.** `kyaos.connections.tools(connections, { appUserId })` gives
+three ready-made tools for the agent's model: `list_connections`,
+`disconnect_connection` and `request_connection`. With them, a user can say
+"connect my GitHub for acme/api" or "disconnect my GitHub". A refusal comes
+back to the model as `{ ok: false, error, message, fixUrl? }`.
+
+`request_connection` takes `{ repository: 'owner/repo', access: 'read' | 'write' }`
+and calls `connect` for the `github-app` connector. It answers with the link
+for the user, or with "already connected". It never returns a token:
+
+```ts
+{ ok: true, status: 'link', authorizationUrl, expiresAt, connectionId } // link_created or link_reused
+{ ok: true, status: 'already_connected', connectionId }
+```
+
+Its description tells the model to show the link to the user and wait for
+them, and that `already_connected` means carry on.
+
+**From the command line.** `helix connect github --repo acme/api --access read --app-user-id u_42`
+(in `@helixid/cli`) checks a connection end to end with no code. It prints
+the link or "already connected", waits for the user, makes one harmless
+GitHub call with a read-only token (also for `--access write`), and prints success or Helix's refusal with its fix
+link. It never prints the token. `helix connections list` and
+`helix connections disconnect` do the rest.
 
 More in [Connections](https://docs.helixid.dev/concepts/connections).
+
+### Document size limit
+
+Documents that come from outside (Entity Cards, credentials, status lists,
+JWTs and JWS, audit events) are refused for their size alone before they are
+validated. The limit is 1 MiB by default: a hosted card is about 3 KB and a
+status list about 1 KB. Change it for the process with
+`setMaxDocumentBytes(bytes)`; `kyaos.verifier.createStatusListFetcher` and
+the status list readers also take `maxDocumentBytes`.
+
+When the SDK fetches a document itself (the status list fetcher, Entity Cards
+and DID documents), it measures the raw body before parsing it: a declared
+`content-length` over the limit is refused before the body is read, and a
+body is read only up to the limit. A fetch you pass in that answers with
+`text()` or a streamed `body`, as `fetch` does, is measured the same way; one
+with only `json()` is measured once parsed.
+
+## Upgrading to 4.0.0
+
+4.0.0 goes with the GitHub connection work and needs a Helix server with it.
+What changes for existing code:
+
+- `kyaos.connections.getToken(target, { scope })`: `scope` is required. A
+  call without it throws `scope_required` and sends nothing. Name the scope
+  the action needs, e.g. `{ scope: [repoScope('read', 'acme/api')] }`.
+- `getToken` throws `connection_refused` (HTTP 502) when Helix answers with no
+  access token, where it returned an `accessToken` of `undefined`.
+- `connect` answers by `outcome` (`link_created`, `link_reused`,
+  `already_connected`); `already_connected` has no `authorizationUrl`.
+- `appUserId` replaces `userRef` and `forUser` (both still work as aliases).
+- `kyaos.connections.tools` returns a third tool, `request_connection`, after
+  `list_connections` and `disconnect_connection`.
+- The `github` entry is gone from `CONNECTOR_RESOURCES`: GitHub is
+  `github-app`.
+- zod 4 instead of zod 3: the zod schemas the package exports are zod 4
+  schemas.
 
 ## Architecture
 

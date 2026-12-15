@@ -30,6 +30,7 @@
  * vectors sign lists with).
  */
 
+import { DocumentTooLargeError, documentTooLargeMessage, isDocumentTooLarge, readJsonDocument, type JsonDocumentResponse } from '../../document-limits.js';
 import { verifyLegacyProof } from '../conformance/legacy.js';
 import { ReasonCodes, type ReasonCode } from './codes.js';
 import { issuerOf, verifyDataIntegrity, type DidResolver } from './data-integrity.js';
@@ -105,6 +106,8 @@ export interface ReadStatusListOptions {
   resolveDid: DidResolver;
   /** Whether the read is live (default) or a cached copy. */
   fresh?: boolean | undefined;
+  /** The most bytes the list may take as JSON; default the process-wide document size limit (1 MiB). */
+  maxDocumentBytes?: number | undefined;
 }
 
 /** Whether `value` is an RFC 3339 date-time with offset that a calendar has (no 30th of February, no 60th second). */
@@ -129,6 +132,8 @@ function windowBound(document: JsonObject, current: string, legacy: string): str
 }
 
 async function readList(document: unknown, format: StatusListFormat, options: ReadStatusListOptions): Promise<StatusListRead> {
+  // Bounded before anything is read: an oversized list is refused for its size alone.
+  if (isDocumentTooLarge(document, options.maxDocumentBytes)) throw malformed(documentTooLargeMessage('the status list', options.maxDocumentBytes));
   if (!isObject(document)) throw malformed('the status list is not a JSON object');
   if (statusListFormat(document) !== format) {
     throw malformed(
@@ -190,26 +195,35 @@ export function readStatusList2021(document: unknown, options: ReadStatusListOpt
 
 /** Reads a list of either format, by the types it states; a list of neither is malformed. */
 export function readStatusListCredential(document: unknown, options: ReadStatusListOptions): Promise<StatusListRead> {
+  if (isDocumentTooLarge(document, options.maxDocumentBytes)) return Promise.reject(malformed(documentTooLargeMessage('the status list', options.maxDocumentBytes)));
   const format = statusListFormat(document);
   if (format === undefined) return Promise.reject(malformed('the document is neither a Bitstring Status List nor a StatusList2021 credential'));
   return readList(document, format, options);
 }
 
-/** The subset of `fetch` a status-list read needs; a SafeFetch fits it. */
-export type StatusListHttpFetch = (url: string) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
+/**
+ * The subset of `fetch` a status-list read needs; a SafeFetch and `fetch`
+ * itself fit it. With `text()` (or a streamed `body`) the raw body is measured
+ * against the size limit before it is parsed; with only `json()`, once parsed.
+ */
+export type StatusListHttpFetch = (url: string) => Promise<{ ok: boolean; status: number } & JsonDocumentResponse>;
 
 export interface StatusListFetcherOptions {
   /** How the list is fetched: the host's SafeFetch (https only, public unicast, size and time bounds). */
   fetch: StatusListHttpFetch;
   /** How the list issuer's DID resolves, for the list's proof. */
   resolveDid: DidResolver;
+  /** The most bytes a list may take, raw and as JSON; default the process-wide document size limit (1 MiB). */
+  maxDocumentBytes?: number | undefined;
 }
 
 /**
  * A `fetchStatusList` seam that fetches the list at its URL and reads it
- * with {@link readStatusListCredential}: proof first, then bits. An
- * unreachable list, a non-2xx answer or a body that is not JSON is
- * `status_unavailable`; every other failure keeps its reader's code.
+ * with {@link readStatusListCredential}: proof first, then bits. The raw
+ * body is measured against the size limit before it is parsed; a list over
+ * it is malformed, as a parsed one over it is. An unreachable list, a non-2xx
+ * answer or a body that is not JSON is `status_unavailable`; every other
+ * failure keeps its reader's code.
  */
 export function createStatusListFetcher(options: StatusListFetcherOptions): FetchStatusList {
   return async (url: string): Promise<StatusListRead> => {
@@ -217,10 +231,11 @@ export function createStatusListFetcher(options: StatusListFetcherOptions): Fetc
     try {
       const response = await options.fetch(url);
       if (!response.ok) throw new Error(`answered ${response.status}`);
-      body = await response.json();
+      body = await readJsonDocument(response, options.maxDocumentBytes);
     } catch (error) {
+      if (error instanceof DocumentTooLargeError) throw malformed(documentTooLargeMessage('the status list', options.maxDocumentBytes));
       throw new StatusListError(ReasonCodes.STATUS_UNAVAILABLE, `status list ${url} could not be read: ${(error as Error).message}`);
     }
-    return readStatusListCredential(body, { resolveDid: options.resolveDid, fresh: true });
+    return readStatusListCredential(body, { resolveDid: options.resolveDid, fresh: true, maxDocumentBytes: options.maxDocumentBytes });
   };
 }
