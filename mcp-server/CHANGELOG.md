@@ -1,5 +1,16 @@
 # @helixid/mcp-server
 
+## 0.2.7
+
+### Patch Changes
+
+- 056c5a4: Move to zod 4 (4.6.6 or newer), for the zod 3 security advisory. Nothing these packages export changes: they export no zod schemas or zod types.
+- Updated dependencies [056c5a4]
+- Updated dependencies [056c5a4]
+- Updated dependencies [48ffde2]
+  - @helixid/cli@0.7.0
+  - @helixid/sdk-js@4.0.0
+
 ## 0.2.6
 
 ### Patch Changes

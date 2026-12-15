@@ -1,5 +1,11 @@
 # @helixid/did-hedera
 
+## 0.2.3
+
+### Patch Changes
+
+- 056c5a4: Move to zod 4 (4.6.6 or newer), for the zod 3 security advisory. Nothing these packages export changes: they export no zod schemas or zod types.
+
 ## 0.2.2
 
 ### Patch Changes
