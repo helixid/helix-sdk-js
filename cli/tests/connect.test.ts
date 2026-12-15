@@ -189,14 +189,14 @@ describe('helix connect', () => {
     await expect(runConnect({ connector: 'github', repo: 'acme/api', appUserId: 'u_42' }, bare.deps)).rejects.toThrow(/^GitHub refused the token for acme\/api: HTTP 401$/);
   });
 
-  it('copes with a GitHub answer that is not JSON, and passes on what is not a Helix refusal', async () => {
+  it('copes with a GitHub answer that is not JSON, and does not call a signing failure a Helix refusal', async () => {
     const replies = (): Reply[] => [{ body: { outcome: 'already_connected', connection: connection() } }, { body: { access_token: TOKEN } }];
     const notJson: GitHubFetch = async () => ({ ok: true, status: 200, json: async () => Promise.reject(new SyntaxError('html')) });
     expect((await runConnect({ connector: 'github', repo: 'acme/api', appUserId: 'u_42' }, { ...run(replies()).deps, githubFetch: notJson })).github.repository).toBe('acme/api');
     const failing: GitHubFetch = async () => ({ ok: false, status: 502, json: async () => Promise.reject(new SyntaxError('html')) });
     await expect(runConnect({ connector: 'github', repo: 'acme/api', appUserId: 'u_42' }, { ...run(replies()).deps, githubFetch: failing })).rejects.toThrow(/^GitHub refused the token for acme\/api: HTTP 502$/);
     const broken = { did: DID, kid: 'key-1', sign: async () => Promise.reject(new TypeError('no key')) } as unknown as typeof signer;
-    await expect(runConnect({ connector: 'github', repo: 'acme/api', appUserId: 'u_42' }, { ...run([]).deps, signer: broken })).rejects.toThrow(/^no key$/);
+    await expect(runConnect({ connector: 'github', repo: 'acme/api', appUserId: 'u_42' }, { ...run([]).deps, signer: broken })).rejects.toThrow(/^The agent's request could not be signed: no key$/);
   });
 
   it('refuses what it cannot check before asking Helix anything', async () => {

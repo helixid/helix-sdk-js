@@ -75,6 +75,8 @@ export function parseTimeoutSeconds(value: string): number {
 /** A refusal as the user reads it: Helix's message and code, and the console page that fixes it. */
 export function describeRefusal(error: unknown): string {
   if (error instanceof kyaos.connections.ConnectionFlowError) {
+    // The signer failed on this machine: Helix was never asked, so it refused nothing.
+    if (error.reason === kyaos.connections.ConnectionReasons.SIGNING_FAILED) return error.message;
     const lines = [`Helix refused: ${error.message} (${error.helixCode ?? error.reason})`];
     if (error.fixUrl) lines.push(`Fix it here: ${error.fixUrl}`);
     return lines.join('\n');
