@@ -9,6 +9,7 @@ import { generateKeyPair } from '../../../src/index.js';
 import { publicKeyToMultibase } from '../../../src/core/keys.js';
 import { EnvSigner, connections, readJwsHeader, verifyJwsByKid } from '../../../src/core/kyaos/index.js';
 import { didKeyDocument } from '../../../src/core/kyaos/verifier/resolve.js';
+import { CustodyApiError } from '../../../src/core/custody/client.js';
 
 const keys = generateKeyPair();
 const signer = new EnvSigner({ did: `did:key:${publicKeyToMultibase(keys.publicKey)}`, envVar: 'K', env: { K: keys.privateKey } });
@@ -345,6 +346,41 @@ describe('kyaos.connections', () => {
     expect(await disconnect!.execute({})).toEqual({ ok: false, error: 'unavailable', message: 'down' });
     // Only lists and the one disconnect went out.
     expect(stand.calls.map((call) => call.method)).toEqual(['GET', 'DELETE', 'GET', 'GET', 'GET']);
+  });
+
+  const failingSigner = (error: Error): connections.ConnectionsClientOptions['signer'] => ({
+    did: signer.did,
+    kid: signer.kid,
+    sign: async () => Promise.reject(error),
+  });
+
+  it('a signing failure is a connection error, and nothing is sent', async () => {
+    const stand = helix([]);
+    const refused = connections.createConnectionsClient({ helixUrl: HELIX, signer: failingSigner(new CustodyApiError(401, 'ACCESS_TOKEN_INVALID', 'Invalid API key')), fetch: stand.fetch });
+    const error = await refused.getToken({ connector: 'github-app', appUserId: 'u' }, { scope: ['repo:read:o/r'] }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(connections.ConnectionFlowError);
+    expect(error).toMatchObject({ reason: connections.ConnectionReasons.REFUSED, helixCode: 'ACCESS_TOKEN_INVALID', httpStatus: 401 });
+    expect((error as Error).message).toContain('Helix would not sign for the agent');
+
+    const down = connections.createConnectionsClient({ helixUrl: HELIX, signer: failingSigner(new TypeError('fetch failed')), fetch: stand.fetch });
+    const failed = await down.list('u').catch((e: unknown) => e);
+    expect(failed).toMatchObject({ reason: connections.ConnectionReasons.SIGNING_FAILED, httpStatus: 503 });
+    expect((failed as Error).message).toContain('could not be signed: fetch failed');
+    expect(stand.calls).toHaveLength(0);
+  });
+
+  it('tools return a signing failure to the model', async () => {
+    const refused = connections.createConnectionsClient({ helixUrl: HELIX, signer: failingSigner(new CustodyApiError(401, 'ACCESS_TOKEN_INVALID', 'Invalid API key')), fetch: helix([]).fetch });
+    const [list, disconnect, request] = connections.tools(refused, { appUserId: 'u' });
+    const answers = [await list!.execute({}), await disconnect!.execute({ connector: 'github-app' }), await request!.execute({ repository: 'acme/api', access: 'read' })];
+    expect(answers.map((a) => [(a as { ok: boolean }).ok, (a as { error: string }).error])).toEqual(Array(3).fill([false, 'ACCESS_TOKEN_INVALID']));
+
+    const down = connections.createConnectionsClient({ helixUrl: HELIX, signer: failingSigner(new Error('network down')), fetch: helix([]).fetch });
+    expect(await connections.tools(down, { appUserId: 'u' })[0]!.execute({})).toEqual({
+      ok: false,
+      error: connections.ConnectionReasons.SIGNING_FAILED,
+      message: "The agent's request could not be signed: network down",
+    });
   });
 
   it('tools rethrow what is not a Helix refusal', async () => {

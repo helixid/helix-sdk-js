@@ -49,6 +49,7 @@
  * material; signing goes through the Signer.
  */
 
+import { CustodyApiError } from '../custody/client.js';
 import { HelixError } from '../HelixError.js';
 import { signJws } from './jws.js';
 import type { Signer } from './signer.js';
@@ -249,6 +250,11 @@ export const ConnectionReasons = {
   RESOURCE_REQUIRED: 'connection_resource_required',
   /** A token request named no scope: every token names its scope. Nothing was sent. */
   SCOPE_REQUIRED: 'scope_required',
+  /**
+   * The agent's signer could not sign the request (its key, or, for a Helix-held key, Helix's signing call
+   * failed for a reason other than a refusal). Nothing was sent to the connections API.
+   */
+  SIGNING_FAILED: 'signing_failed',
 } as const;
 export type ConnectionReason = (typeof ConnectionReasons)[keyof typeof ConnectionReasons];
 
@@ -370,10 +376,18 @@ export function createConnectionsClient(options: ConnectionsClientOptions): Conn
   const clock = options.clock ?? Date.now;
   const sleep = options.sleep ?? defaultSleep;
 
-  const sign = (body: Record<string, unknown>, typ: string, audience: string): Promise<string> =>
-    signJws({ ...body, iss: options.signer.did, aud: audience, iat: Math.floor(clock() / 1000), jti: `urn:uuid:${globalThis.crypto.randomUUID()}` }, options.signer, {
-      header: { typ },
-    });
+  const sign = async (body: Record<string, unknown>, typ: string, audience: string): Promise<string> => {
+    try {
+      return await signJws({ ...body, iss: options.signer.did, aud: audience, iat: Math.floor(clock() / 1000), jti: `urn:uuid:${globalThis.crypto.randomUUID()}` }, options.signer, {
+        header: { typ },
+      });
+    } catch (error) {
+      // A Helix-held key: Helix refused to sign (a wrong API key, say).
+      if (error instanceof CustodyApiError) throw new ConnectionFlowError(ConnectionReasons.REFUSED, `Helix would not sign for the agent: ${error.message}`, error.status, error.code);
+      // The signer failed: Helix unreachable, or a broken key.
+      throw new ConnectionFlowError(ConnectionReasons.SIGNING_FAILED, `The agent's request could not be signed: ${error instanceof Error ? error.message : String(error)}`, 503);
+    }
+  };
 
   const call = async (url: string, init: { method: string; headers: Record<string, string>; body?: string }): Promise<unknown> => {
     let response: Awaited<ReturnType<ConnectionsFetch>>;
@@ -529,7 +543,7 @@ export interface ConnectionTool {
     additionalProperties: false;
   };
   /**
-   * Never throws for something Helix refused: returns `{ ok: false, error,
+   * Never throws for something Helix refused, or a request the signer could not sign: returns `{ ok: false, error,
    * message, fixUrl? }` so the model can tell the user, give the owner the
    * fix link, or ask which one.
    */

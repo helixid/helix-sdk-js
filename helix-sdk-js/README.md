@@ -224,6 +224,13 @@ there: a missing scope goes to the agent's Connectors section, a revoked
 agent to the agent's page, a revoked connection to Linked accounts, and an
 unverified email to the verify page.
 
+A request the agent's signer could not sign is a `ConnectionFlowError` too,
+and nothing is sent. With a Helix-held key, when Helix refuses to sign (a
+wrong API key, say), the reason is `connection_refused` and `helixCode` is
+the signing API's code, such as `ACCESS_TOKEN_INVALID`. Any other signing
+failure, for example Helix not answering, is reason `signing_failed`. The
+chat tools return both to the model as `{ ok: false, ... }`.
+
 ```ts
 try {
   await connections.getToken({ connection: connection.id }, { scope: [scope] });
