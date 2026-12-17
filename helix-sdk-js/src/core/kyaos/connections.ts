@@ -35,8 +35,9 @@
  * Nothing in here is connector-specific: every connector Helix runs works the same way.
  *
  * GitHub is the `github-app` connector (Helix's GitHub App; per-repository
- * scopes from `repoScope('read' | 'write', 'owner/repo')`, and every token
- * GitHub narrows to the asked repositories and access).
+ * scopes from `githubScope(kind, level, 'owner/repo')`, for the code, pull
+ * requests, issues, CI results and workflow files, and every token GitHub
+ * narrows to the asked repositories and permissions).
  *
  * Every call is a request the agent signs with its DID key (a compact EdDSA
  * JWS with a typ per kind, the route's URL as audience and a single-use jti),
@@ -68,15 +69,103 @@ export const SIGNED_REQUEST_HEADER = 'x-helix-request';
 export const CONNECTOR_RESOURCES: Readonly<Record<string, string>> = { 'github-app': 'https://api.github.com' };
 
 /**
- * A `github-app` scope: one repository, read (clone, fetch) or write (also
- * push). Helix mints each token from its GitHub App narrowed to exactly the
- * repositories and access asked, so GitHub itself refuses anything else.
+ * What a `github-app` scope can ask for in one repository, and the levels
+ * each one takes:
+ *
+ * - `repo`: the code. `read` is clone and fetch; `write` also push.
+ * - `pulls`: pull requests. `write` opens and updates them (`gh pr create`).
+ * - `issues`: `read`, or `write` to open, edit and comment on them.
+ * - `checks`: CI results (checks and commit statuses), `read` only.
+ * - `workflows`: GitHub Actions workflow files, `write` only; it comes with
+ *   `repo` write, since the files change by pushing.
+ *
+ * Write covers read of the same kind in the same repository; one kind never
+ * covers another.
+ */
+export interface GitHubScopeLevels {
+  repo: 'read' | 'write';
+  pulls: 'read' | 'write';
+  issues: 'read' | 'write';
+  checks: 'read';
+  workflows: 'write';
+}
+/** A kind of `github-app` scope: `repo`, `pulls`, `issues`, `checks` or `workflows`. */
+export type GitHubScopeKind = keyof GitHubScopeLevels;
+/** A `github-app` scope level: `read` or `write` (which kinds take which: {@link GitHubScopeLevels}). */
+export type GitHubScopeLevel = GitHubScopeLevels[GitHubScopeKind];
+
+/** The levels each kind takes: `checks` is read only, `workflows` write only. */
+export const GITHUB_SCOPE_LEVELS: Readonly<Record<GitHubScopeKind, readonly GitHubScopeLevel[]>> = {
+  repo: ['read', 'write'],
+  pulls: ['read', 'write'],
+  issues: ['read', 'write'],
+  checks: ['read'],
+  workflows: ['write'],
+};
+
+const OWNER_REPO = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/;
+
+const invalidScope = (message: string): ConnectionFlowError => new ConnectionFlowError(ConnectionReasons.REFUSED, message, 400, 'invalid_scope');
+
+/**
+ * A `github-app` scope, `<kind>:<level>:<owner>/<repo>`, for one repository:
+ * `githubScope('pulls', 'write', 'acme/api')` is `pulls:write:acme/api`.
+ * Helix mints each token from its GitHub App narrowed to exactly the
+ * repositories and permissions asked, so GitHub itself refuses anything
+ * else. A kind or level that is not a scope, or a repository that is not
+ * `owner/repo`, throws `ConnectionFlowError` with `invalid_scope`.
+ */
+export function githubScope<K extends GitHubScopeKind>(kind: K, level: GitHubScopeLevels[K], repository: string): string {
+  const levels = Object.prototype.hasOwnProperty.call(GITHUB_SCOPE_LEVELS, kind) ? GITHUB_SCOPE_LEVELS[kind] : undefined;
+  if (levels === undefined) throw invalidScope(`Not a GitHub permission: ${String(kind)} (repo, pulls, issues, checks or workflows)`);
+  if (!levels.includes(level)) throw invalidScope(`${kind} is ${levels.length > 1 ? levels.join(' or ') : `${levels[0]!} only`}, not ${String(level)}`);
+  if (typeof repository !== 'string' || !OWNER_REPO.test(repository)) throw invalidScope(`Not an owner/repo name: ${String(repository)}`);
+  return `${kind}:${level}:${repository}`;
+}
+
+/**
+ * A `github-app` code scope: one repository, read (clone, fetch) or write
+ * (also push). The same as `githubScope('repo', access, repository)`.
  */
 export function repoScope(access: 'read' | 'write', repository: string): string {
-  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/.test(repository)) {
-    throw new ConnectionFlowError(ConnectionReasons.REFUSED, `Not an owner/repo name: ${repository}`, 400, 'invalid_scope');
-  }
-  return `repo:${access}:${repository}`;
+  return githubScope('repo', access, repository);
+}
+
+const SCOPE_WORDS: Readonly<Record<string, string>> = {
+  'repo:read': 'Read code in {r} (clone and fetch, no push)',
+  'repo:write': 'Read and push code in {r}',
+  'pulls:read': 'Read pull requests in {r}',
+  'pulls:write': 'Open and update pull requests in {r}',
+  'issues:read': 'Read issues in {r}',
+  'issues:write': 'Open, edit and comment on issues in {r}',
+  'checks:read': 'See CI results (checks and commit statuses) in {r}',
+  'workflows:write': 'Change GitHub Actions workflow files in {r}',
+};
+
+/**
+ * A scope in words, as Helix's consent page shows it: `pulls:write:acme/api`
+ * is "Open and update pull requests in acme/api". A scope that is not a
+ * `github-app` one comes back as it is.
+ */
+export function describeScope(scope: string): string {
+  const [kind = '', level = '', ...rest] = scope.split(':');
+  const repository = rest.join(':');
+  const words = Object.prototype.hasOwnProperty.call(SCOPE_WORDS, `${kind}:${level}`) ? SCOPE_WORDS[`${kind}:${level}`] : undefined;
+  return words === undefined || repository.length === 0 ? scope : words.replace('{r}', repository);
+}
+
+/**
+ * Scopes in words for the middle of a sentence, as `request_connection` and
+ * the CLI say them: each as `describeScope` says it with a small first
+ * letter, joined with "; ". A scope it does not know is shown as it is.
+ */
+export function scopesInWords(scopes: readonly string[]): string {
+  return scopes
+    .map((scope) => {
+      const words = describeScope(scope);
+      return words === scope ? scope : words.charAt(0).toLowerCase() + words.slice(1);
+    })
+    .join('; ');
 }
 
 /** The git config key `gitEnv` sets: an extra HTTP header for https://github.com only. */
@@ -178,6 +267,18 @@ export interface ConnectLink {
   authorizationUrl: string;
   /** When the link stops working (10 minutes after it was made). */
   expiresAt: string;
+  /**
+   * Set when the user already has an active connection here that does not
+   * cover everything asked: the asked scopes it lacks. The link asks for that
+   * connection's scopes plus these. Absent from a Helix from before this.
+   */
+  missingScopes?: string[];
+  /**
+   * The id of the active connection this link replaces, in the same case as
+   * `missingScopes`. When the user approves, the new connection becomes
+   * active and this one is revoked; declined or expired, it stays as it was.
+   */
+  replaces?: string;
 }
 
 /** An active connection already covers everything asked: no link, nothing for the user to do. */
@@ -206,7 +307,9 @@ export interface TokenOptions {
   resource?: string;
   /**
    * The scopes the token is for: some or all of the connection's, e.g.
-   * `[repoScope('read', 'acme/api')]`. Required: a token always names its
+   * `[repoScope('read', 'acme/api')]`, or
+   * `[repoScope('write', 'acme/api'), githubScope('pulls', 'write', 'acme/api')]`
+   * to push a branch and open a pull request. Required: a token always names its
    * scope, and Helix refuses a request without one. Left out or empty,
    * `getToken` throws `scope_required` before anything is sent.
    */
@@ -339,6 +442,11 @@ export interface ConnectionsClient {
    * - `already_connected`: an active connection already covers everything
    *   asked; no link, and the user does nothing. A write connection covers read.
    *
+   * When the user has an active connection here that does not cover
+   * everything asked, the link also carries `missingScopes` (what it lacks)
+   * and `replaces` (its id): the user approves the old scopes plus the new
+   * ones, and the new connection replaces the old one.
+   *
    * A link nobody finishes expires after 10 minutes, and any token it picked
    * up is revoked and deleted.
    */
@@ -434,9 +542,15 @@ export function createConnectionsClient(options: ConnectionsClientOptions): Conn
         collectionUrl,
       );
       const body = await call(collectionUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ request }) });
-      const answer = (body !== null && typeof body === 'object' && !Array.isArray(body) ? body : {}) as { outcome?: ConnectOutcome };
+      const answer = { ...(body !== null && typeof body === 'object' && !Array.isArray(body) ? body : {}) } as { outcome?: ConnectOutcome; missingScopes?: unknown; replaces?: unknown };
       // A Helix from before connect outcomes answers a new link with no outcome.
-      return (answer.outcome === undefined ? { ...answer, outcome: ConnectOutcomes.LINK_CREATED } : answer) as ConnectResult;
+      if (answer.outcome === undefined) answer.outcome = ConnectOutcomes.LINK_CREATED;
+      // The link replaces a connection that does not cover everything asked: the scopes it lacks (as Helix sent
+      // them, strings only) and its id. A connection already covering it has neither.
+      if (answer.outcome === ConnectOutcomes.ALREADY_CONNECTED || !Array.isArray(answer.missingScopes)) delete answer.missingScopes;
+      else answer.missingScopes = answer.missingScopes.filter((scope) => typeof scope === 'string');
+      if (answer.outcome === ConnectOutcomes.ALREADY_CONNECTED || typeof answer.replaces !== 'string' || answer.replaces.length === 0) delete answer.replaces;
+      return answer as ConnectResult;
     },
 
     async status(connectionId) {
@@ -528,6 +642,11 @@ export function createConnectionsClient(options: ConnectionsClientOptions): Conn
   return client;
 }
 
+/** One input of a {@link ConnectionTool}: a string, or a list of strings from a fixed set. */
+export type ConnectionToolProperty =
+  | { type: 'string'; description: string; enum?: string[] }
+  | { type: 'array'; description: string; items: { type: 'string'; enum: string[] } };
+
 /**
  * A chat tool for the agent's LLM: a name, what it does, a JSON Schema for its
  * input, and `execute`. The shape maps directly onto MCP tools, Anthropic and
@@ -538,7 +657,7 @@ export interface ConnectionTool {
   description: string;
   inputSchema: {
     type: 'object';
-    properties: Record<string, { type: 'string'; description: string; enum?: string[] }>;
+    properties: Record<string, ConnectionToolProperty>;
     required: string[];
     additionalProperties: false;
   };
@@ -581,9 +700,60 @@ const refused = (error: unknown): { ok: false; error: string; message: string; f
   throw error;
 };
 
+/**
+ * What `request_connection` can ask for besides the code, and the scope each
+ * one adds: `pulls` is `pulls:write`, `issues:read` and `issues:write` are
+ * themselves, `checks` is `checks:read`, `workflows` is `workflows:write`
+ * (only with `access: 'write'`).
+ */
+export type GitHubExtra = 'pulls' | 'issues:read' | 'issues:write' | 'checks' | 'workflows';
+
+const GITHUB_EXTRAS: Readonly<Record<GitHubExtra, readonly [GitHubScopeKind, GitHubScopeLevel]>> = {
+  pulls: ['pulls', 'write'],
+  'issues:read': ['issues', 'read'],
+  'issues:write': ['issues', 'write'],
+  checks: ['checks', 'read'],
+  workflows: ['workflows', 'write'],
+};
+
+const EXTRAS_LIST = Object.keys(GITHUB_EXTRAS)
+  .map((extra) => `"${extra}"`)
+  .join(', ');
+
+/**
+ * The scopes `request_connection` asks for: the code at `access`, then each
+ * extra once, in the order asked. Refuses what is not a list of extras, both
+ * issues levels, and workflow files without write; then a repository that is
+ * not owner/repo (thrown as `invalid_scope`).
+ */
+function requestScopes(access: 'read' | 'write', repository: string, extras: unknown): string[] | { ok: false; error: string; message: string } {
+  const notList = extras !== undefined && extras !== null && !Array.isArray(extras);
+  const names: unknown[] = Array.isArray(extras) ? extras.map((entry) => (typeof entry === 'string' ? entry.trim() : entry)) : notList ? [extras] : [];
+  const unknown = names.findIndex((name) => typeof name !== 'string' || !Object.prototype.hasOwnProperty.call(GITHUB_EXTRAS, name));
+  if (notList || unknown >= 0) {
+    // JSON shows what the model sent; a value JSON cannot show (undefined) is shown as JavaScript would.
+    const shown = notList ? JSON.stringify(extras) : (JSON.stringify(names[unknown]) ?? String(names[unknown]));
+    return { ok: false, error: 'invalid_request', message: `extras is a list of ${EXTRAS_LIST}, not ${shown}` };
+  }
+  const asked = [...new Set(names as GitHubExtra[])];
+  if (asked.includes('issues:read') && asked.includes('issues:write')) return { ok: false, error: 'invalid_request', message: 'Ask for "issues:read" or "issues:write", not both' };
+  if (asked.includes('workflows') && access !== 'write') return { ok: false, error: 'invalid_request', message: '"workflows" needs access "write": workflow files are pushed as code' };
+  return [githubScope('repo', access, repository), ...asked.map((extra) => githubScope(GITHUB_EXTRAS[extra][0], GITHUB_EXTRAS[extra][1], repository))];
+}
+
 /** What `request_connection` answers: the link to show the user, or already connected. Never a token. */
 export type RequestConnectionAnswer =
-  | { ok: true; status: 'link'; authorizationUrl: string; expiresAt: string; connectionId: string }
+  | {
+      ok: true;
+      status: 'link';
+      authorizationUrl: string;
+      expiresAt: string;
+      connectionId: string;
+      /** Set when the link replaces the user's current connection: what that connection does not cover. */
+      missingScopes?: string[];
+      /** Set with `missingScopes`: what to tell the user. */
+      message?: string;
+    }
   | { ok: true; status: 'already_connected'; connectionId: string }
   | { ok: false; error: string; message: string; fixUrl?: string };
 
@@ -594,8 +764,9 @@ export type RequestConnectionAnswer =
  * upstream token) and `request_connection` (connect the user's GitHub for one
  * repository: a link to show them, or already connected). Pass them to the
  * agent's LLM. No tool ever returns a token: when the agent acts, it gets one
- * with `getToken`, naming the scope (`repoScope(access, repository)`, the
- * same the tool asked for).
+ * with `getToken`, naming the scope (`repoScope(access, repository)`, or
+ * `githubScope(kind, level, repository)` for an extra, the same the tool
+ * asked for).
  */
 export function tools(client: ConnectionsClient, options: ConnectionToolsOptions): ConnectionTool[] {
   const appUserId = appUserIdOf(options);
@@ -662,13 +833,22 @@ export function tools(client: ConnectionsClient, options: ConnectionToolsOptions
       name: 'request_connection',
       description:
         'Connect the user\'s GitHub to this agent through Helix for one repository: read (clone, fetch) or write (also push). Ask for write only when you need to push. ' +
+        'Add extras only for what you need: "pulls" to open or update a pull request (with write to push its branch), "issues:read" to read issues or "issues:write" to open, edit or comment on them, ' +
+        '"checks" to see CI results (checks and commit statuses), "workflows" to change .github/workflows files (needs write). ' +
         'When the answer has status "link", show authorizationUrl to the user, ask them to open it, approve on Helix and sign in at GitHub, and wait for them to say they are done before you use the repository; the link stops working at expiresAt. ' +
+        'When the answer also has missingScopes, the user\'s current connection does not cover them: show the link the same way; approving it replaces the old connection. ' +
         'When the answer has status "already_connected", the user already connected it: carry on, there is nothing for them to do.',
       inputSchema: {
         type: 'object',
         properties: {
           repository: { type: 'string', description: 'The GitHub repository, as owner/repo (e.g. "acme/api").' },
           access: { type: 'string', enum: ['read', 'write'], description: '"read" to clone and fetch, "write" to also push.' },
+          extras: {
+            type: 'array',
+            items: { type: 'string', enum: Object.keys(GITHUB_EXTRAS) },
+            description:
+              'More permissions in the same repository: "pulls" (open and update pull requests), "issues:read" or "issues:write" (read, or open, edit and comment on issues), "checks" (see CI results), "workflows" (change GitHub Actions workflow files; needs access "write"). Leave out for code only.',
+          },
         },
         required: ['repository', 'access'],
         additionalProperties: false,
@@ -677,10 +857,18 @@ export function tools(client: ConnectionsClient, options: ConnectionToolsOptions
         const access = optionalText(input, 'access');
         if (access !== 'read' && access !== 'write') return { ok: false, error: 'invalid_request', message: 'access is "read" or "write"' };
         try {
-          const scope = repoScope(access, optionalText(input, 'repository') ?? '');
-          const started = await client.connect({ connector: 'github-app', scopes: [scope], appUserId });
+          const scopes = requestScopes(access, optionalText(input, 'repository') ?? '', input['extras']);
+          if (!Array.isArray(scopes)) return scopes;
+          const started = await client.connect({ connector: 'github-app', scopes, appUserId });
           if (started.outcome === ConnectOutcomes.ALREADY_CONNECTED) return { ok: true, status: 'already_connected', connectionId: started.connection.id };
-          return { ok: true, status: 'link', authorizationUrl: started.authorizationUrl, expiresAt: started.expiresAt, connectionId: started.connection.id };
+          const link = { ok: true as const, status: 'link' as const, authorizationUrl: started.authorizationUrl, expiresAt: started.expiresAt, connectionId: started.connection.id };
+          if (started.replaces === undefined) return link;
+          const missingScopes = started.missingScopes ?? [];
+          return {
+            ...link,
+            missingScopes,
+            message: `The current connection does not cover: ${scopesInWords(missingScopes)}. Show the user this link to approve; the old connection is replaced when they do.`,
+          };
         } catch (error) {
           return refused(error);
         }

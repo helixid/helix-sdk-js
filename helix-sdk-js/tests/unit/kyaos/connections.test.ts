@@ -556,6 +556,12 @@ describe('kyaos.connections', () => {
       properties: {
         repository: { type: 'string', description: 'The GitHub repository, as owner/repo (e.g. "acme/api").' },
         access: { type: 'string', enum: ['read', 'write'], description: '"read" to clone and fetch, "write" to also push.' },
+        extras: {
+          type: 'array',
+          items: { type: 'string', enum: ['pulls', 'issues:read', 'issues:write', 'checks', 'workflows'] },
+          description:
+            'More permissions in the same repository: "pulls" (open and update pull requests), "issues:read" or "issues:write" (read, or open, edit and comment on issues), "checks" (see CI results), "workflows" (change GitHub Actions workflow files; needs access "write"). Leave out for code only.',
+        },
       },
       required: ['repository', 'access'],
       additionalProperties: false,
@@ -564,8 +570,13 @@ describe('kyaos.connections', () => {
     expect(request.description).toBe(
       "Connect the user's GitHub to this agent through Helix for one repository: read (clone, fetch) or write (also push). " +
         'Ask for write only when you need to push. ' +
+        'Add extras only for what you need: "pulls" to open or update a pull request (with write to push its branch), ' +
+        '"issues:read" to read issues or "issues:write" to open, edit or comment on them, ' +
+        '"checks" to see CI results (checks and commit statuses), "workflows" to change .github/workflows files (needs write). ' +
         'When the answer has status "link", show authorizationUrl to the user, ask them to open it, approve on Helix and sign in ' +
         'at GitHub, and wait for them to say they are done before you use the repository; the link stops working at expiresAt. ' +
+        "When the answer also has missingScopes, the user's current connection does not cover them: show the link the same way; " +
+        'approving it replaces the old connection. ' +
         'When the answer has status "already_connected", the user already connected it: carry on, there is nothing for them to do.',
     );
 
@@ -618,5 +629,179 @@ describe('kyaos.connections', () => {
     expect(stand.calls).toHaveLength(0);
     await c.getToken({ connection: 'conn_1' }, { scope: ['repo:read:o/r'] });
     expect(new URLSearchParams(stand.calls[0]!.body).get('scope')).toBe('repo:read:o/r');
+  });
+
+  it('githubScope builds every kind at the levels it takes, and refuses the rest as invalid_scope', () => {
+    expect(connections.githubScope('repo', 'read', 'acme/api')).toBe('repo:read:acme/api');
+    expect(connections.githubScope('repo', 'write', 'acme/api')).toBe('repo:write:acme/api');
+    expect(connections.githubScope('pulls', 'write', 'acme/api')).toBe('pulls:write:acme/api');
+    expect(connections.githubScope('pulls', 'read', 'acme/api')).toBe('pulls:read:acme/api');
+    expect(connections.githubScope('issues', 'read', 'Acme-1/api.js')).toBe('issues:read:Acme-1/api.js');
+    expect(connections.githubScope('issues', 'write', 'acme/api')).toBe('issues:write:acme/api');
+    expect(connections.githubScope('checks', 'read', 'acme/api')).toBe('checks:read:acme/api');
+    expect(connections.githubScope('workflows', 'write', 'acme/api')).toBe('workflows:write:acme/api');
+    // The old helper is the repo kind.
+    expect(connections.repoScope('write', 'acme/api')).toBe(connections.githubScope('repo', 'write', 'acme/api'));
+    expect(connections.GITHUB_SCOPE_LEVELS).toEqual({ repo: ['read', 'write'], pulls: ['read', 'write'], issues: ['read', 'write'], checks: ['read'], workflows: ['write'] });
+
+    const refusal = (message: string) => ({ name: 'ConnectionFlowError', reason: 'connection_refused', helixCode: 'invalid_scope', httpStatus: 400, message });
+    const thrown = (build: () => string): unknown => {
+      try {
+        build();
+      } catch (error) {
+        return error;
+      }
+      return undefined;
+    };
+    const anyScope = connections.githubScope as (kind: string, level: string, repository: unknown) => string;
+    expect(thrown(() => anyScope('checks', 'write', 'acme/api'))).toMatchObject(refusal('checks is read only, not write'));
+    expect(thrown(() => anyScope('workflows', 'read', 'acme/api'))).toMatchObject(refusal('workflows is write only, not read'));
+    expect(thrown(() => anyScope('pulls', 'admin', 'acme/api'))).toMatchObject(refusal('pulls is read or write, not admin'));
+    expect(thrown(() => anyScope('actions', 'write', 'acme/api'))).toMatchObject(refusal('Not a GitHub permission: actions (repo, pulls, issues, checks or workflows)'));
+    expect(thrown(() => anyScope('toString', 'read', 'acme/api'))).toMatchObject({ helixCode: 'invalid_scope' });
+    expect(thrown(() => anyScope('pulls', 'write', 'acme'))).toMatchObject(refusal('Not an owner/repo name: acme'));
+    expect(thrown(() => anyScope('pulls', 'write', 'acme/api/x'))).toMatchObject(refusal('Not an owner/repo name: acme/api/x'));
+    expect(thrown(() => anyScope('pulls', 'write', 7))).toMatchObject(refusal('Not an owner/repo name: 7'));
+  });
+
+  it('describeScope says a scope as the consent page does; anything else comes back as it is', () => {
+    expect(['repo:read', 'repo:write', 'pulls:read', 'pulls:write', 'issues:read', 'issues:write', 'checks:read', 'workflows:write'].map((s) => connections.describeScope(`${s}:o/r`))).toEqual([
+      'Read code in o/r (clone and fetch, no push)',
+      'Read and push code in o/r',
+      'Read pull requests in o/r',
+      'Open and update pull requests in o/r',
+      'Read issues in o/r',
+      'Open, edit and comment on issues in o/r',
+      'See CI results (checks and commit statuses) in o/r',
+      'Change GitHub Actions workflow files in o/r',
+    ]);
+    for (const other of ['read:user', 'checks:write:o/r', 'repo:read:', 'toString:x:o/r', 'repo', '']) expect(connections.describeScope(other)).toBe(other);
+    expect(connections.scopesInWords(['pulls:write:acme/api', 'read:user', 'checks:read:acme/api'])).toBe(
+      'open and update pull requests in acme/api; read:user; see CI results (checks and commit statuses) in acme/api',
+    );
+    expect(connections.scopesInWords([])).toBe('');
+  });
+
+  it('connect hands back missingScopes and replaces when the link replaces a connection, and drops them when malformed', async () => {
+    const link = { outcome: 'link_created', connection: connection({ id: 'conn_2', status: 'pending' }), authorizationUrl: 'https://helix/consent?t=x', expiresAt: 'y' };
+    const { stand, connections: c } = client([
+      { status: 201, body: { ...link, missingScopes: ['pulls:write:acme/api'], replaces: 'conn_1' } },
+      { status: 200, body: { ...link, outcome: 'link_reused', missingScopes: ['pulls:write:acme/api'], replaces: 'conn_1' } },
+      { status: 201, body: { ...link, missingScopes: 'pulls:write:acme/api', replaces: '' } },
+      { status: 201, body: { ...link, missingScopes: [7, 'checks:read:acme/api'], replaces: 9 } },
+      { status: 201, body: link },
+      { status: 200, body: { outcome: 'already_connected', connection: connection(), missingScopes: [], replaces: 'conn_0' } },
+    ]);
+    const scopes = [connections.repoScope('write', 'acme/api'), connections.githubScope('pulls', 'write', 'acme/api')];
+    const first = await c.connect({ connector: 'github-app', scopes, appUserId: 'u' });
+    expect(first).toEqual({ ...link, missingScopes: ['pulls:write:acme/api'], replaces: 'conn_1' });
+    expect((await signed(JSON.parse(stand.calls[0]!.body!).request)).claims).toMatchObject({ scopes: ['repo:write:acme/api', 'pulls:write:acme/api'] });
+    expect(await c.connect({ connector: 'github-app', scopes, appUserId: 'u' })).toMatchObject({ outcome: 'link_reused', replaces: 'conn_1' });
+    const malformed = await c.connect({ connector: 'github-app', scopes, appUserId: 'u' });
+    expect(malformed).not.toHaveProperty('missingScopes');
+    expect(malformed).not.toHaveProperty('replaces');
+    // Only the strings of the list are kept.
+    const mixed = await c.connect({ connector: 'github-app', scopes, appUserId: 'u' });
+    expect(mixed).toMatchObject({ missingScopes: ['checks:read:acme/api'] });
+    expect(mixed).not.toHaveProperty('replaces');
+    // A Helix from before: a plain link.
+    expect(await c.connect({ connector: 'github-app', scopes, appUserId: 'u' })).toEqual(link);
+    // Already connected never has them.
+    const already = await c.connect({ connector: 'github-app', scopes, appUserId: 'u' });
+    expect(already).toEqual({ outcome: 'already_connected', connection: connection() });
+  });
+
+  it('getToken takes any kind of scope and passes upstream_permission_missing through with its fix link', async () => {
+    const fix = 'https://github.com/organizations/acme/settings/installations/42';
+    const { stand, connections: c } = client([
+      { body: { access_token: 'ghs_1', scope: 'repo:write:acme/api pulls:write:acme/api' } },
+      {
+        status: 403,
+        body: { error: 'upstream_permission_missing', error_description: 'The HelixID GitHub App on acme has not been given pull_requests yet: the account owner accepts the new permission on GitHub', error_uri: fix },
+      },
+    ]);
+    const scope = [connections.repoScope('write', 'acme/api'), connections.githubScope('pulls', 'write', 'acme/api')];
+    expect((await c.getToken({ connection: 'conn_1' }, { scope })).scopes).toEqual(scope);
+    expect(new URLSearchParams(stand.calls[0]!.body).get('scope')).toBe('repo:write:acme/api pulls:write:acme/api');
+    const error = await c.getToken({ connector: 'github-app', appUserId: 'u' }, { scope }).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ name: 'ConnectionFlowError', reason: 'connection_refused', helixCode: 'upstream_permission_missing', httpStatus: 403, fixUrl: fix });
+    expect((error as Error).message).toContain('has not been given pull_requests yet');
+  });
+
+  it('request_connection: extras become scopes, the link that replaces a connection says what it lacks', async () => {
+    const pending = connection({ id: 'conn_2', status: 'pending', account: null });
+    const link = { connection: pending, authorizationUrl: `${HELIX}/consent?t=x`, expiresAt: '2026-11-28T10:10:00.000Z' };
+    const { stand, connections: c } = client([
+      { status: 201, body: { outcome: 'link_created', ...link, missingScopes: ['pulls:write:acme/api', 'checks:read:acme/api'], replaces: 'conn_1' } },
+      { status: 200, body: { outcome: 'link_reused', ...link, replaces: 'conn_1' } },
+      { status: 201, body: { outcome: 'link_created', ...link } },
+      { status: 200, body: { outcome: 'already_connected', connection: connection() } },
+      {
+        status: 403,
+        body: { error: { code: 'upstream_permission_missing', message: 'The HelixID GitHub App on acme has not been given issues yet', fixUrl: 'https://github.com/settings/installations/42' } },
+      },
+    ]);
+    const request = connections.tools(c, { appUserId: 'user-42' })[2]!;
+    const sent = async (i: number): Promise<unknown> => (await signed(JSON.parse(stand.calls[i]!.body!).request)).claims['scopes'];
+
+    expect(await request.execute({ repository: 'acme/api', access: 'write', extras: ['checks', 'pulls'] })).toEqual({
+      ok: true,
+      status: 'link',
+      authorizationUrl: link.authorizationUrl,
+      expiresAt: link.expiresAt,
+      connectionId: 'conn_2',
+      missingScopes: ['pulls:write:acme/api', 'checks:read:acme/api'],
+      message:
+        'The current connection does not cover: open and update pull requests in acme/api; see CI results (checks and commit statuses) in acme/api. Show the user this link to approve; the old connection is replaced when they do.',
+    });
+    // The code first, then each extra once, in the order asked.
+    expect(await sent(0)).toEqual(['repo:write:acme/api', 'checks:read:acme/api', 'pulls:write:acme/api']);
+
+    // replaces with no missingScopes from Helix: missingScopes is [].
+    const replacing = await request.execute({ repository: 'acme/api', access: 'write', extras: ['workflows', 'issues:write', ' pulls ', 'workflows'] });
+    expect(replacing).toMatchObject({ missingScopes: [] });
+    expect(replacing).not.toHaveProperty('replaces');
+    expect(await sent(1)).toEqual(['repo:write:acme/api', 'workflows:write:acme/api', 'issues:write:acme/api', 'pulls:write:acme/api']);
+
+    // No replacement: the plain link, no message.
+    const plain = await request.execute({ repository: 'acme/api', access: 'read', extras: ['issues:read'] });
+    expect(plain).not.toHaveProperty('message');
+    expect(plain).not.toHaveProperty('missingScopes');
+    expect(await sent(2)).toEqual(['repo:read:acme/api', 'issues:read:acme/api']);
+
+    expect(await request.execute({ repository: 'acme/api', access: 'read', extras: null })).toEqual({ ok: true, status: 'already_connected', connectionId: 'conn_1' });
+    expect(await sent(3)).toEqual(['repo:read:acme/api']);
+
+    // The App's installation lacks the permission: the refusal and where the account owner accepts it.
+    expect(await request.execute({ repository: 'acme/api', access: 'read', extras: ['issues:write'] })).toEqual({
+      ok: false,
+      error: 'upstream_permission_missing',
+      message: 'The HelixID GitHub App on acme has not been given issues yet',
+      fixUrl: 'https://github.com/settings/installations/42',
+    });
+    expect(stand.calls).toHaveLength(5);
+
+    // Refused before anything is sent, checked in this order: access, extras, repository.
+    const notExtras = (shown: string) => ({ ok: false, error: 'invalid_request', message: `extras is a list of "pulls", "issues:read", "issues:write", "checks", "workflows", not ${shown}` });
+    expect(await request.execute({ repository: 'acme/api', access: 'write', extras: ['pulls', ' actions '] })).toEqual(notExtras('"actions"'));
+    expect(await request.execute({ repository: 'acme/api', access: 'write', extras: [7] })).toEqual(notExtras('7'));
+    expect(await request.execute({ repository: 'acme/api', access: 'write', extras: ['pulls', null] })).toEqual(notExtras('null'));
+    expect(await request.execute({ repository: 'acme/api', access: 'write', extras: [undefined] })).toEqual(notExtras('undefined'));
+    expect(await request.execute({ repository: 'acme/api', access: 'write', extras: ['toString'] })).toEqual(notExtras('"toString"'));
+    expect(await request.execute({ repository: 'acme/api', access: 'write', extras: 'pulls' })).toEqual(notExtras('"pulls"'));
+    expect(await request.execute({ repository: 'nope', access: 'write', extras: { pulls: true } })).toEqual(notExtras('{"pulls":true}'));
+    expect(await request.execute({ repository: 'acme/api', access: 'read', extras: ['issues:read', 'issues:write'] })).toEqual({
+      ok: false,
+      error: 'invalid_request',
+      message: 'Ask for "issues:read" or "issues:write", not both',
+    });
+    expect(await request.execute({ repository: 'nope', access: 'read', extras: ['workflows'] })).toEqual({
+      ok: false,
+      error: 'invalid_request',
+      message: '"workflows" needs access "write": workflow files are pushed as code',
+    });
+    expect(await request.execute({ repository: 'acme/api', access: 'admin', extras: ['actions'] })).toEqual({ ok: false, error: 'invalid_request', message: 'access is "read" or "write"' });
+    expect(await request.execute({ repository: 'nope', access: 'read', extras: ['pulls'] })).toEqual({ ok: false, error: 'invalid_scope', message: 'Not an owner/repo name: nope' });
+    expect(stand.calls).toHaveLength(5);
   });
 });
