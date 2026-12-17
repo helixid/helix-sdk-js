@@ -208,6 +208,7 @@ export function createProgram(): Command {
     .argument('<connector>', 'github (Helix\'s GitHub App)')
     .requiredOption('--repo <owner/repo>', 'The repository to ask for')
     .option('--access <level>', 'read, or write (read and write)', 'read')
+    .option('--with <list>', 'More permissions in the repository, comma-separated: pulls, issues (read and write), issues:read, checks, workflows (needs --access write)')
     .requiredOption('--app-user-id <id>', "Your app's own id for the person (Helix creates no account for them)")
     .option('--label <label>', 'Which of the person\'s GitHub accounts, when they link several')
     .option('--return-url <url>', "Where Helix sends the person afterwards: one of the agent's allowed return URLs")
@@ -218,6 +219,7 @@ export function createProgram(): Command {
         connector,
         repo: options.repo,
         access: options.access,
+        with: options.with,
         appUserId: options.appUserId,
         label: options.label,
         returnUrl: options.returnUrl,

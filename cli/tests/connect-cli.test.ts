@@ -22,17 +22,19 @@ describe('helix connect / connections on the command line', () => {
       connector: 'github',
       repo: 'acme/api',
       access: 'read',
+      with: undefined,
       appUserId: 'u_42',
       label: undefined,
       returnUrl: undefined,
       apiUrl: process.env.HELIX_API_URL ?? 'https://api.helixid.dev',
       timeout: 600,
     });
-    await helix('connect', 'github', '--repo', 'acme/api', '--access', 'write', '--app-user-id', 'u_42', '--label', 'work', '--return-url', 'https://app.example/back', '--api-url', 'https://helix.test', '--timeout', '30');
+    await helix('connect', 'github', '--repo', 'acme/api', '--access', 'write', '--with', 'pulls,checks', '--app-user-id', 'u_42', '--label', 'work', '--return-url', 'https://app.example/back', '--api-url', 'https://helix.test', '--timeout', '30');
     expect(commands.runConnect).toHaveBeenLastCalledWith({
       connector: 'github',
       repo: 'acme/api',
       access: 'write',
+      with: 'pulls,checks',
       appUserId: 'u_42',
       label: 'work',
       returnUrl: 'https://app.example/back',

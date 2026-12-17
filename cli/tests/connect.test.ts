@@ -17,6 +17,7 @@ import {
   runConnectionsDisconnect,
   runConnectionsList,
   signerFromEnv,
+  parseWith,
   type GitHubFetch,
 } from '../src/commands/connect.js';
 
@@ -205,6 +206,74 @@ describe('helix connect', () => {
     await expect(runConnect({ connector: 'github', repo: 'acme/api', access: 'admin', appUserId: 'u' }, deps)).rejects.toThrow('--access is read or write, not "admin"');
     await expect(runConnect({ connector: 'github', repo: 'not-a-repo', appUserId: 'u' }, deps)).rejects.toThrow('Not an owner/repo name: not-a-repo');
     expect(stand.calls).toHaveLength(0);
+  });
+
+  it('--with adds pull requests, issues, CI results and workflow files to what it asks for; the check stays one read-only GET', async () => {
+    const { lines, stand, gh, deps } = run([
+      { status: 201, body: { outcome: 'link_created', connection: connection({ status: 'pending' }), authorizationUrl: LINK, expiresAt: 'x' } },
+      { body: connection() },
+      { body: { access_token: TOKEN, scope: 'repo:read:acme/api' } },
+    ]);
+    await runConnect({ connector: 'github', repo: 'acme/api', access: 'write', with: 'pulls, Checks,workflows', appUserId: 'u_42' }, deps);
+    expect(claims(JSON.parse(stand.calls[0]!.body!).request as string)).toMatchObject({
+      scopes: ['repo:write:acme/api', 'pulls:write:acme/api', 'checks:read:acme/api', 'workflows:write:acme/api'],
+    });
+    expect(lines[0]).toBe('Ask the user to open this link to let this agent read and write acme/api and open pull requests, see CI results, change workflow files there (it expires at x):');
+    expect(Object.fromEntries(new URLSearchParams(stand.calls[2]!.body))['scope']).toBe('repo:read:acme/api');
+    expect(gh.seen).toHaveLength(1);
+    expect(lines.join('\n')).not.toContain(TOKEN);
+  });
+
+  it('--with: issues is issues write; names are case-insensitive and repeats dropped; the rest is refused before anything is sent', async () => {
+    expect(parseWith(undefined, 'read')).toEqual([]);
+    expect(parseWith('issues', 'read')).toEqual([{ kind: 'issues', level: 'write', words: 'work on issues' }]);
+    expect(parseWith(' Issues:Read , PULLS,pulls', 'read').map((extra) => `${extra.kind}:${extra.level}`)).toEqual(['issues:read', 'pulls:write']);
+    expect(parseWith('workflows', 'write')).toEqual([{ kind: 'workflows', level: 'write', words: 'change workflow files' }]);
+    const takes = '--with takes pulls, issues, issues:read, checks, workflows (comma-separated), not';
+    expect(() => parseWith('', 'read')).toThrow(`${takes} ""`);
+    expect(() => parseWith(' , ', 'write')).toThrow(`${takes} " , "`);
+    expect(() => parseWith('issues:write', 'write')).toThrow(`${takes} "issues:write"`);
+    expect(() => parseWith('constructor', 'write')).toThrow(`${takes} "constructor"`);
+    expect(() => parseWith('issues,issues:read', 'write')).toThrow('--with takes issues (read and write) or issues:read, not both');
+
+    const { stand, deps } = run([]);
+    await expect(runConnect({ connector: 'github', repo: 'acme/api', with: 'workflows', appUserId: 'u' }, deps)).rejects.toThrow(
+      '--with workflows needs --access write: workflow files are pushed as code',
+    );
+    await expect(runConnect({ connector: 'github', repo: 'acme/api', access: 'write', with: 'pulls,Actions', appUserId: 'u' }, deps)).rejects.toThrow(`${takes} "actions"`);
+    expect(stand.calls).toHaveLength(0);
+  });
+
+  it('says when the new link replaces a connection that does not cover what was asked', async () => {
+    const { lines, stand, deps } = run([
+      {
+        status: 201,
+        body: { outcome: 'link_created', connection: connection({ id: 'conn_2', status: 'pending' }), authorizationUrl: LINK, expiresAt: 'x', missingScopes: ['pulls:write:acme/api'], replaces: 'conn_1' },
+      },
+      { body: connection({ id: 'conn_2' }) },
+      { body: { access_token: TOKEN } },
+      { status: 200, body: { outcome: 'link_reused', connection: connection({ id: 'conn_2', status: 'pending' }), authorizationUrl: LINK, expiresAt: 'x', replaces: 'conn_1' } },
+      { body: connection({ id: 'conn_2' }) },
+      { body: { access_token: TOKEN } },
+    ]);
+    await runConnect({ connector: 'github', repo: 'acme/api', access: 'write', with: 'pulls', appUserId: 'u_42' }, deps);
+    expect(lines[0]).toBe('Your current connection does not cover: open and update pull requests in acme/api; approve the new link (it replaces the old connection)');
+    expect(lines[1]).toMatch(/^Ask the user to open this link/);
+    expect(stand.calls[1]!.url).toBe(`${HELIX}/v1/connections/conn_2`);
+    lines.length = 0;
+    await runConnect({ connector: 'github', repo: 'acme/api', access: 'write', with: 'pulls', appUserId: 'u_42' }, deps);
+    expect(lines[0]).toBe('Your current connection does not cover: ; approve the new link (it replaces the old connection)');
+  });
+
+  it("prints the GitHub App's missing permission with the page where the account owner accepts it", async () => {
+    const fixUrl = 'https://github.com/settings/installations/42';
+    const { deps } = run([
+      { body: { outcome: 'already_connected', connection: connection() } },
+      { status: 403, body: { error: 'upstream_permission_missing', error_description: 'The HelixID GitHub App on octocat has not been given pull_requests yet', error_uri: fixUrl } },
+    ]);
+    await expect(runConnect({ connector: 'github', repo: 'acme/api', access: 'write', with: 'pulls', appUserId: 'u_42' }, deps)).rejects.toThrow(
+      `Helix refused: The HelixID GitHub App on octocat has not been given pull_requests yet (upstream_permission_missing)\nFix it here: ${fixUrl}`,
+    );
   });
 
   it('uses the global fetch for GitHub and console.log by default, and the hosted API when nothing names one', async () => {
