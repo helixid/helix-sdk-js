@@ -94,12 +94,55 @@ async function refusing<T>(step: () => Promise<T>): Promise<T> {
   }
 }
 
+/** What `--with` takes, the scope kind and level each asks for, and how the CLI says it. `issues` is issues write. */
+const WITH_EXTRAS: Readonly<Record<string, readonly [kyaos.connections.GitHubScopeKind, kyaos.connections.GitHubScopeLevel, string]>> = {
+  pulls: ['pulls', 'write', 'open pull requests'],
+  issues: ['issues', 'write', 'work on issues'],
+  'issues:read': ['issues', 'read', 'read issues'],
+  checks: ['checks', 'read', 'see CI results'],
+  workflows: ['workflows', 'write', 'change workflow files'],
+};
+
+export interface WithExtra {
+  kind: kyaos.connections.GitHubScopeKind;
+  level: kyaos.connections.GitHubScopeLevel;
+  /** How the CLI says it: "open pull requests". */
+  words: string;
+}
+
+/**
+ * `--with pulls,checks`: the extras, case-insensitive, each once in the
+ * order given. Refused before anything is sent: a name it does not take,
+ * `issues` with `issues:read`, and `workflows` without `--access write`.
+ */
+export function parseWith(value: string | undefined, access: 'read' | 'write'): WithExtra[] {
+  if (value === undefined) return [];
+  const names = value
+    .split(',')
+    .map((name) => name.trim().toLowerCase())
+    .filter(Boolean);
+  const unknown = names.find((name) => !Object.prototype.hasOwnProperty.call(WITH_EXTRAS, name));
+  if (names.length === 0 || unknown !== undefined) throw new Error(`--with takes ${Object.keys(WITH_EXTRAS).join(', ')} (comma-separated), not "${unknown ?? value}"`);
+  if (names.includes('issues') && names.includes('issues:read')) throw new Error('--with takes issues (read and write) or issues:read, not both');
+  if (names.includes('workflows') && access !== 'write') throw new Error('--with workflows needs --access write: workflow files are pushed as code');
+  return [...new Set(names)].map((name) => {
+    const [kind, level, words] = WITH_EXTRAS[name]!;
+    return { kind, level, words };
+  });
+}
+
 export interface ConnectOptions {
   /** `github` (Helix's GitHub App). */
   connector: string;
   /** `owner/repo`. */
   repo: string;
   access?: string;
+  /**
+   * `--with`: more permissions in the repository, comma-separated: `pulls`,
+   * `issues` (read and write), `issues:read`, `checks`, `workflows` (needs
+   * `access` write).
+   */
+  with?: string;
   appUserId: string;
   label?: string;
   returnUrl?: string;
@@ -116,8 +159,9 @@ export interface ConnectRun {
 }
 
 /**
- * `helix connect github --repo acme/api --access read --app-user-id u_42`:
- * asks Helix for the connection, prints the consent link (or "already
+ * `helix connect github --repo acme/api --access read --app-user-id u_42`
+ * (plus `--with pulls,checks` for more than the code): asks Helix for the
+ * connection, prints the consent link (or "already
  * connected"), waits for the user, gets a read-only token (also for
  * `--access write`) and makes one GitHub call with it (the repository's
  * metadata). Prints success, or the
@@ -129,18 +173,20 @@ export async function runConnect(options: ConnectOptions, deps: ConnectDeps = {}
   if (connector !== 'github-app') throw new Error(`helix connect checks GitHub only: use "helix connect github", not "${options.connector}"`);
   const access = options.access ?? 'read';
   if (access !== 'read' && access !== 'write') throw new Error(`--access is read or write, not "${access}"`);
+  const extras = parseWith(options.with, access);
   const scope = kyaos.connections.repoScope(access, options.repo);
+  const extraScopes = extras.map((extra) => kyaos.connections.githubScope(extra.kind, extra.level, options.repo));
   // The check is one GET: a read-only token is enough, whatever access the connection has.
   const readScope = kyaos.connections.repoScope('read', options.repo);
   const timeout = options.timeout ?? 600;
   if (!Number.isSafeInteger(timeout) || timeout < 1) throw new Error(`--timeout is a whole number of seconds above 0, not "${String(timeout)}"`);
-  const what = access === 'write' ? `read and write ${options.repo}` : `read ${options.repo}`;
+  const what = `${access === 'write' ? `read and write ${options.repo}` : `read ${options.repo}`}${extras.length === 0 ? '' : ` and ${extras.map((extra) => extra.words).join(', ')} there`}`;
   const client = await clientFor(options.apiUrl, deps);
 
   const started = await refusing(() =>
     client.connect({
       connector,
-      scopes: [scope],
+      scopes: [scope, ...extraScopes],
       appUserId: options.appUserId,
       ...(options.label === undefined ? {} : { label: options.label }),
       ...(options.returnUrl === undefined ? {} : { returnUrl: options.returnUrl }),
@@ -149,6 +195,9 @@ export async function runConnect(options: ConnectOptions, deps: ConnectDeps = {}
   if (started.outcome === 'already_connected') {
     log(`Already connected: ${options.appUserId} already lets this agent ${what}. No link needed.`);
   } else {
+    if (started.replaces !== undefined) {
+      log(`Your current connection does not cover: ${kyaos.connections.scopesInWords(started.missingScopes ?? [])}; approve the new link (it replaces the old connection)`);
+    }
     log(`${started.outcome === 'link_reused' ? 'The link from before is still waiting' : 'Ask the user to open this link'} to let this agent ${what} (it expires at ${started.expiresAt}):`);
     log(`  ${started.authorizationUrl}`);
     log('Waiting for the user to approve on Helix and sign in at GitHub...');

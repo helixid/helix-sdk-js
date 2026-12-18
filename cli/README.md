@@ -159,8 +159,8 @@ helix connect github --repo acme/api --access read --app-user-id u_42
    connection already covers it (a second run asks the person for nothing).
 3. It waits while the person approves on Helix and signs in at GitHub.
 4. It gets a read-only token and makes one harmless GitHub call with it (it
-   reads the repository's metadata). With `--access write` the connection is
-   for read and write, but the check still asks for a read-only token.
+   reads the repository's metadata). With `--access write` or `--with` the
+   connection covers more, but the check still asks for a read-only token.
 5. It prints success, or Helix's exact refusal with the console link that
    fixes it (for example the agent's Connectors section when its base visa
    lacks `github:repo:write`).
@@ -170,8 +170,35 @@ It never prints the token.
 `--app-user-id` is your app's own id for the person. Helix doesn't create an
 account for them, it only remembers which GitHub account they linked.
 `--access write` asks for read and write; read and write also covers read.
-GitHub connects through Helix's GitHub App, with the permissions contents
-(read and write) and metadata (read).
+GitHub connects through Helix's GitHub App: `--access` is the code (contents),
+and every token also gets metadata (read).
+
+`--with <list>` asks for more than the code in the same repository,
+comma-separated:
+
+| `--with` | Scope | What the agent can do |
+|---|---|---|
+| `pulls` | `pulls:write` | Open and update pull requests (`gh pr create`; pushing the branch needs `--access write`) |
+| `issues` | `issues:write` | Open, edit and comment on issues |
+| `issues:read` | `issues:read` | Read issues |
+| `checks` | `checks:read` | See CI results (checks and commit statuses) |
+| `workflows` | `workflows:write` | Change GitHub Actions workflow files (needs `--access write`) |
+
+```bash
+helix connect github --repo acme/api --access write --with pulls,checks --app-user-id u_42
+```
+
+Names are case-insensitive and repeats are dropped. `workflows` without
+`--access write`, `issues` with `issues:read`, or anything not in the list
+is refused before anything is sent. The agent's base visa must allow each one (the
+owner ticks the same options on the agent's GitHub connector in the console).
+
+When the person already has a connection that doesn't cover everything
+asked (say write, and now pull requests too), Helix makes a new link for the
+old access plus the new, and the command prints "Your current connection
+does not cover: …; approve the new link (it replaces the old connection)".
+When the person approves, the new connection replaces the old one; when
+they don't, the old one stays.
 
 Other options: `--label` (which of the person's GitHub accounts),
 `--return-url` (one of the agent's allowed return URLs), `--timeout <seconds>`
