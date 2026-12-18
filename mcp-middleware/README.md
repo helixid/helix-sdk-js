@@ -30,8 +30,8 @@ app.use(helixMcpGate({ resource: 'https://orders.example/mcp', verifier, toolSco
 // node:http: createServer((req, res) => gate(req, res, () => handleMcp(req, res)))
 ```
 
-The options are the guard's (`MCPMiddlewareOptions`: `verifier`, `toolScopes`, `openMethods`, `resourceScopes`, `promptScopes`, `oauth`, `auditSink`, `needsAuthorization`, ...) plus:
-- `resource`, `authorizationServers`, `resourceName`, `scopesSupported` for the RFC 9728 metadata;
+The options are the guard's (`MCPMiddlewareOptions`: `verifier`, `toolScopes`, `openMethods`, `resourceScopes`, `promptScopes`, `oauth`, `legacy`, `credentialsRequired`, `upgrade`, `auditSink`, `needsAuthorization`, ...) plus:
+- `resource`, `authorizationServers` (default: each `helixOAuth()` issuer), `resourceName`, `scopesSupported` for the RFC 9728 metadata;
 - `audit`: leave it out and the gate sends audit by itself with `HELIX_API_KEY` (see [Audit](#audit-the-gate-sends-it-by-itself)); settings, a trail of your own, or `false`;
 - `kyaos`, the L2-A runtime;
 - `env`, `maxBodyBytes`, `trustProxy`, `onServerError`.
@@ -145,6 +145,88 @@ OAuth: a JWT is routed to its issuer by the (unverified) `iss` claim and verifie
 Audit: every decision is passed to `auditSink` and awaited before the tool runs: allowed and refused, for an identified caller (KYA-OS agent or OAuth subject) and, anonymously, for one the guard could not identify (see above). A failing sink never blocks a call: it is a console warning (or `onAuditError`'s to handle). OAuth callers have no agent DID, so set `serviceDid`. With `helixMcpGate` you set none of this: the gate sends audit by itself (next section).
 
 The audit log holds typed producer events (KYA-OS AAP-1). A trail's `toolAuditSink()` records each decision as typed events: a KYA-OS caller (story F-2) as `proof.verified` (verification code `KYAOS_PROOF_<level>`, with `_CACHED` when a status was not read live) then `authorization.approved` / `authorization.denied`, a request proof the local verifier refused as `proof.rejected` by its first reason code, an OAuth caller as the authorization event alone; each strictly validated (an unknown member is refused), sequenced per source with `previousSourceEventDigest` and digested. The gate also records the lifecycle of each tool call (`session.established`, then `tool.call.started` / `completed` / `failed` / `denied` under one correlation id). No event ever holds tool arguments, a response, a bearer token or a credential; an OAuth subject is recorded as a keyed commitment; tool names are withheld unless `includeToolNames` is set.
+
+## Three ways in, one principal: HelixID OAuth, your own keys, "credentials required"
+
+Beside KYA-OS request proofs, the guard takes three kinds of caller, and hands every identified one to you as a
+`HelixPrincipal` on `caller.principal` (`authMethod`, a stable `id`, `verifiedAgent`, `scopes`, and `agentDid`,
+`subject`, `issuer`, `clientId`, `credentialId`, `level`, `legacy` where they apply):
+
+| `authMethod` | How the caller got in | `verifiedAgent` | Recorded as |
+|---|---|---|---|
+| `kyaos` | KYA-OS request proof / delegation chain | yes | its DID; `proof.verified`, source `delegation` |
+| `helix-oauth` | access token from HelixID's authorization server (`helixOAuth()`) | yes | the Helix-held agent DID (`act.sub`); source `grant`, `grantRef` = the consent grant |
+| `oauth` | access token from a third-party authorization server | no | keyed commitment of `sub`; source `policy` |
+| `legacy` | your own API key or token (`legacy.validate`) | no | keyed commitment of the key's owner; source `policy` |
+
+Every decision of an identified caller carries `authorization.verificationCode: auth:<method>`, so a dashboard can
+compare key-based and verified calls (HelixID's account audit view does).
+
+**HelixID OAuth** lets MCP clients with no SDK connect as verified agents (MCP Authorization: RFC 9728 → RFC 8414 →
+dynamic client registration → PKCE). Register the MCP server as an OAuth resource at your Helix API, with your own
+login page as its `loginUrl`, then:
+
+```ts
+import { helixMcpGate, helixOAuth, createHelixOAuthLogin, HELIX_AUTHORIZATION_PARAM } from '@helixid/mcp-middleware';
+
+const resource = 'https://orders.example/mcp';
+app.use(helixMcpGate({ resource, toolScopes, oauth: helixOAuth({ helixUrl: HELIX_API_URL, resource }) }));
+// The gate now advertises HELIX_API_URL as its authorization server (RFC 9728), unless you pass authorizationServers.
+
+// Your login page: Helix sends the browser to loginUrl?helix_authorization=<id>.
+const login = createHelixOAuthLogin({ helixUrl: HELIX_API_URL, serviceDid, signer });
+app.get('/oauth/login', requireYourOwnLogin, async (req, res) => {
+  const authorizationId = login.authorizationIdOf(req.url);       // the HELIX_AUTHORIZATION_PARAM parameter
+  const { url } = await login.complete(authorizationId, req.user.id); // signs the login assertion
+  res.redirect(303, url);                                          // Helix asks the user's consent, then returns a code
+});
+```
+
+The token's `sub` is a hash of your service DID and your user id (`serviceUserRefOf` in `@helixid/core`); `act.sub` is
+the agent HelixID holds for that client and user; `scope` is what the user granted. `helixUrl` has no default: nothing
+is sent to `api.helixid.dev` unless you name it.
+
+**Your own keys** keep working while clients move over:
+
+```ts
+helixMcpGate({
+  resource, toolScopes,
+  legacy: {
+    headers: ['x-api-key'],                                       // default ['authorization']
+    validate: async ({ header, scheme, value }) => {              // undefined = not one of yours
+      const key = await keys.find(value);
+      return key && { principalId: key.accountId, scopes: key.scopes, label: key.name };
+    },
+  },
+});
+```
+
+A bearer JWT from a configured `oauth` issuer always goes to OAuth; any other `Authorization` value goes to `validate`
+first (an unknown bearer then goes on to OAuth when one is configured). A key `validate` does not know is
+`LEGACY_KEY_INVALID` (401 `invalid_token`); a key next to another credential is `CREDENTIAL_CONFLICT`. Scopes apply to
+legacy callers as to anyone else. A `validate` that throws is a server fault (500), not a refusal.
+
+**"Credentials required"** moves a tool to verified agents only. `credentialsRequired: true` covers every gated
+method; `tools: { refund_order: { credentialsRequired: true } }` one tool (`false` exempts one). It is checked after the
+scopes and before the Card level. A `legacy` or `oauth` caller gets `CredentialsRequiredError`
+(`CREDENTIALS_REQUIRED`):
+
+```
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer error="insufficient_user_authentication", error_description="<upgrade message>",
+                  resource_metadata="https://orders.example/.well-known/oauth-protected-resource/mcp", KyaOS ...
+
+{ "error": "insufficient_user_authentication", "error_description": "<upgrade message>",
+  "upgrade": { "message": "<upgrade message>", "url": "<upgrade.url>", "authorization_servers": ["<HELIX_API_URL>"] } }
+```
+
+`upgrade: { message?, url? }` sets what callers are told (default `DEFAULT_UPGRADE_MESSAGE`). The refusal is audited
+as `authorization.denied` with reason `credentials_required`. A HelixID OAuth agent missing a scope gets the ordinary
+`insufficient_scope` 403 naming it (it signs in again for more), never the KYA-OS consent challenge.
+
+Migrating from 3.x: `authMethod` (on the caller and on `ToolAuditEvent`) now also takes `'helix-oauth'` and
+`'legacy'`, so an exhaustive `switch` needs the new cases; nothing else changes unless you set `helixOAuth`, `legacy`
+or `credentialsRequired`.
 
 ## Audit: the gate sends it by itself
 

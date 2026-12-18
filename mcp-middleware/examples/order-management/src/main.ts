@@ -16,6 +16,9 @@ import {
   createKyaOs,
   createLocalVerifier,
   createNeedsAuthorization,
+  createHelixOAuthLogin,
+  helixOAuth,
+  HELIX_AUTHORIZATION_PARAM,
   type AuditSink,
   type GateAudit,
   type AuthResult,
@@ -39,6 +42,7 @@ import { LEVEL_VARIABLES, describeLevelSettings, readLevelSettings } from './lev
 import { consentFromSettings, describeConsent, readConsentSettings, requireConsentFor, type ConsentSettings } from './consent-env.js';
 import { createConsentLogin, type ConsentLogin } from './consent-login.js';
 import { describeWellKnown, wellKnownFromEnv, type WellKnownFromEnv } from './well-known-env.js';
+import { OAUTH_LOGIN_PATH, credentialsRequiredOptions, describeAccess, legacyFromSettings, readAccessSettings, type AccessSettings } from './access-env.js';
 
 /**
  * Configuration (environment):
@@ -103,6 +107,20 @@ import { describeWellKnown, wellKnownFromEnv, type WellKnownFromEnv } from './we
  *                         | { provider: "okta", domain, authorizationServerId?, introspection? }
  *                         | { provider: "keycloak", baseUrl, realm, introspection? }
  *                         or custom { issuer, jwksUri?, introspection?: { clientId, clientSecret, endpoint? } }
+ *   HELIX_OAUTH_URL       HelixID OAuth: MCP clients sign in through HelixID's authorization server (no SDK).
+ *                         Its tokens are accepted for MCP_RESOURCE and HelixID is advertised in the RFC 9728
+ *                         metadata. The resource is registered at that Helix API with this server's
+ *                         /oauth/login as its loginUrl. No default: never api.helixid.dev unless you set it.
+ *   HELIX_OAUTH_LOGIN_USERS the users /oauth/login signs in, name:password,... (demo accounts); after the sign-in
+ *                         the page signs the login assertion and sends the browser back to Helix. Needs
+ *                         SERVICE_DID and SERVICE_SIGNING_KEY. HELIX_OAUTH_SERVICE_NAME brands the page.
+ *   LEGACY_API_KEYS       this service's own API keys, accepted while clients move over: a JSON object,
+ *                         key (16+ characters) -> { "principal": "...", "scopes": [...], "label": "..." }.
+ *                         LEGACY_API_KEY_HEADER is where they come (default x-api-key; authorization takes
+ *                         Authorization values). Keys are held as sha256 digests only.
+ *   CREDENTIALS_REQUIRED_TOOLS  tools only verified agents may call (KYA-OS or HelixID OAuth), comma-separated,
+ *                         or * for every one; a legacy key or third-party token gets 401
+ *                         insufficient_user_authentication with UPGRADE_MESSAGE (and UPGRADE_URL).
  *   DEMO_MODE=1           local demo only: accept the fixed bearer tokens below instead of an
  *                         authorization server. Refused unless HOST is loopback.
  *   PUBLIC_ORIGIN         KYA-OS story C-A: serve this server's did.json and card.json (its did:web is
@@ -341,8 +359,22 @@ function oauthIssuersFromEnv(): OAuthIssuerOptions[] {
 }
 
 const issuers = oauthIssuersFromEnv();
+// The other ways in: HelixID OAuth, this service's own keys, and which tools need a verified agent.
+let access: AccessSettings = {};
+try {
+  access = readAccessSettings(env, [...Object.keys(TOOL_SCOPES), ...(env['KYAOS_DOWNSTREAM_URL'] ? [FORWARD_TOOL] : [])]);
+} catch (error) {
+  fail((error as Error).message);
+}
+if (access.helixOAuth) {
+  try {
+    issuers.push(helixOAuth({ helixUrl: access.helixOAuth.helixUrl, resource }));
+  } catch (error) {
+    fail(`HELIX_OAUTH_URL: ${(error as Error).message}`);
+  }
+}
 if (demo && issuers.length > 0) {
-  fail('use either DEMO_MODE or OAUTH_ISSUER / OAUTH_ISSUERS, not both');
+  fail('use either DEMO_MODE or OAUTH_ISSUER / OAUTH_ISSUERS / HELIX_OAUTH_URL, not both');
 }
 
 const auth: Omit<MCPMiddlewareOptions, 'toolScopes' | 'requiredScopes'> = {
@@ -388,8 +420,12 @@ if (demo) {
 } else if (issuers.length > 0) {
   auth.oauth = issuers;
 }
-if (!serviceDid && !auth.validateOAuthToken && !auth.oauth) {
-  fail('no way to authenticate callers: set SERVICE_DID (KYA-OS request proofs), OAUTH_ISSUER / OAUTH_ISSUERS, or DEMO_MODE=1');
+if (access.legacy) auth.legacy = legacyFromSettings(access.legacy);
+if (!serviceDid && !auth.validateOAuthToken && !auth.oauth && !auth.legacy) {
+  fail('no way to authenticate callers: set SERVICE_DID (KYA-OS request proofs), HELIX_OAUTH_URL, OAUTH_ISSUER / OAUTH_ISSUERS, LEGACY_API_KEYS, or DEMO_MODE=1');
+}
+if (access.credentialsRequired && !serviceDid && !access.helixOAuth) {
+  fail('CREDENTIALS_REQUIRED_TOOLS leaves those tools to verified agents: set SERVICE_DID (KYA-OS) or HELIX_OAUTH_URL so one can get in');
 }
 
 const publicOrigin = env['PUBLIC_ORIGIN'];
@@ -457,6 +493,31 @@ if (env['SERVICE_SIGNING_KEY']) {
   }
 } else if (env['KYAOS_NONCE_STORE'] || env['KYAOS_PUBLIC_ORIGIN'] || env['KYAOS_CLOCK_SKEW_SECONDS'] || env['KYAOS_SESSIONS'] || env['KYAOS_SESSION_TTL_MINUTES']) {
   fail('KYAOS_* settings need SERVICE_SIGNING_KEY');
+}
+
+// HelixID OAuth sign-in: Helix sends the browser to /oauth/login?helix_authorization=<id>; after this service's
+// own login the page signs the login assertion and sends the browser back to Helix, which asks the user's consent.
+let oauthLogin: ConsentLogin | undefined;
+if (access.helixOAuth?.users) {
+  if (!serviceDid || !env['SERVICE_SIGNING_KEY']) fail('HELIX_OAUTH_LOGIN_USERS needs SERVICE_DID and SERVICE_SIGNING_KEY (the login assertion is signed by this service)');
+  const helixLogin = createHelixOAuthLogin({
+    helixUrl: access.helixOAuth.helixUrl,
+    serviceDid,
+    signer: new kyaos.EnvSigner({ did: serviceDid, envVar: 'SERVICE_SIGNING_KEY' }),
+  });
+  oauthLogin = createConsentLogin({
+    users: access.helixOAuth.users,
+    start: async (authorizationId, username) => {
+      if (authorizationId === '') throw new Error('This sign-in link names no authorization: start again from your app');
+      return (await helixLogin.complete(authorizationId, username)).url;
+    },
+    path: OAUTH_LOGIN_PATH,
+    postPath: OAUTH_LOGIN_PATH,
+    param: HELIX_AUTHORIZATION_PARAM,
+    cookie: 'order_oauth_session',
+    intro: 'Sign in to connect your app to your orders.',
+    ...(access.helixOAuth.serviceName === undefined ? {} : { serviceName: access.helixOAuth.serviceName }),
+  });
 }
 
 // Story L3-D: forward_lookup_order calls another order service on the agent's behalf.
@@ -716,10 +777,15 @@ try {
 }
 const wellKnown = discovery.wellKnown;
 
+// Which tools need a verified agent (KYA-OS or HelixID OAuth), on top of the per-tool settings above.
+Object.assign(auth, credentialsRequiredOptions(auth.tools, access));
+const accessLines = describeAccess(access);
+
 const server = createOrderServer({
   resource,
   ...(identity ? { identity } : {}),
   ...(consentLogin ? { consentLogin } : {}),
+  ...(oauthLogin ? { oauthLogin } : {}),
   ...(issuers.length > 0 ? { authorizationServers: issuers.map((i) => i.issuer) } : {}),
   auth,
   ...(audit ? { audit } : {}),
@@ -758,6 +824,9 @@ server.listen(port, host, () => {
     );
   }
   console.log(`  OAuth:       ${demo ? 'DEMO tokens demo-reader, demo-admin, demo-agent, demo-agent-2' : modes.length ? modes.join(', ') : 'off'}`);
+  console.log(`  HelixID OAuth: ${accessLines.helixOAuth}`);
+  console.log(`  Legacy keys: ${accessLines.legacy}`);
+  console.log(`  Credentials required: ${accessLines.credentialsRequired}`);
   console.log(
     `  Audit:       ${
       [
