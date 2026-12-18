@@ -116,3 +116,45 @@ export function keycloak(options: {
       : {}),    ...(options.introspectJwts ? { introspectJwts: true } : {}),
   };
 }
+
+/**
+ * HelixID's own OAuth authorization server, for MCP clients that sign in with
+ * no SDK (MCP Authorization spec: RFC 9728 → RFC 8414 → DCR → PKCE). Its
+ * access tokens are EdDSA JWTs (`typ: at+jwt`) for one resource: `sub` is the
+ * provider's user (a hash of the service DID and its user id), `act.sub` the
+ * Helix-held agent DID acting for them, `scope` the scopes the user granted
+ * and `helix_grant` the consent grant. Callers come out as `helix-oauth`:
+ * verified agents, so they pass `credentialsRequired`.
+ *
+ * `helixUrl` is the Helix API the resource is registered with, and is
+ * required: there is no production default. `resource` is this MCP server's
+ * URL, exactly as registered (the tokens' `aud`). `introspection` (this
+ * service's DID and its service API key) also lets revoked tokens be seen
+ * before they expire, with `introspectJwts`.
+ */
+export function helixOAuth(options: {
+  helixUrl: string;
+  resource: string | string[];
+  introspection?: ProviderIntrospection;
+  /** Also introspect each JWT, to see revocation before expiry. Needs `introspection`. */
+  introspectJwts?: boolean;
+}): OAuthIssuerOptions {
+  const issuer = required(options.helixUrl, 'helixOAuth: helixUrl').replace(/\/+$/, '');
+  const url = new URL(issuer);
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error(`helixOAuth: helixUrl must be http(s), got ${options.helixUrl}`);
+  const resources = Array.isArray(options.resource) ? options.resource : [options.resource];
+  if (resources.length === 0 || resources.some((resource) => typeof resource !== 'string' || resource.trim().length === 0)) {
+    throw new Error('helixOAuth: resource is required (this MCP server\'s URL, as registered at Helix)');
+  }
+  return {
+    issuer,
+    audience: options.resource,
+    jwksUri: `${issuer}/oauth/jwks.json`,
+    algorithms: ['EdDSA'],
+    requireAccessTokenType: true,
+    scopeClaims: ['scope'],
+    authMethod: 'helix-oauth',
+    ...(options.introspection ? { introspection: { ...options.introspection, endpoint: `${issuer}/oauth/introspect` } } : {}),
+    ...(options.introspectJwts ? { introspectJwts: true } : {}),
+  };
+}

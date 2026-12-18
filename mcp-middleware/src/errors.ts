@@ -6,6 +6,7 @@ import { InsufficientScopeError } from '@helixid/sdk-js';
 export type MCPAuthErrorCode =
   | 'CREDENTIAL_CONFLICT'
   | 'OAUTH_TOKEN_INVALID'
+  | 'LEGACY_KEY_INVALID'
   | 'TOOL_NOT_PERMITTED'
   | 'RESOURCE_NOT_PERMITTED'
   | 'PROMPT_NOT_PERMITTED';
@@ -13,6 +14,7 @@ export type MCPAuthErrorCode =
 const STATUS: Record<MCPAuthErrorCode, number> = {
   CREDENTIAL_CONFLICT: 400,
   OAUTH_TOKEN_INVALID: 401,
+  LEGACY_KEY_INVALID: 401,
   TOOL_NOT_PERMITTED: 403,
   RESOURCE_NOT_PERMITTED: 403,
   PROMPT_NOT_PERMITTED: 403,

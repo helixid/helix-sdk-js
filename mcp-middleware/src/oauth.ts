@@ -26,6 +26,29 @@ export interface AuthResult {
    * custom validator leaves it out.
    */
   cnfJkt?: string;
+  /** The issuer that vouched for the token (the validated `iss`, or the introspecting issuer's). */
+  issuer?: string;
+  /**
+   * Which kind of OAuth caller this is: `helix-oauth` for a token from HelixID's
+   * authorization server configured through `helixOAuth()`, else `oauth`.
+   * A custom `validateOAuthToken` may set it; left out, `oauth`.
+   */
+  authMethod?: OAuthAuthMethod;
+  /** RFC 8693 `act.sub`: the actor the token was issued to act as (HelixID: the agent DID). */
+  actor?: string;
+  /** HelixID tokens: the consent grant the token rests on (`helix_grant`). */
+  credentialId?: string;
+}
+
+/** The kinds of OAuth caller: a third-party authorization server, or HelixID's own. */
+export type OAuthAuthMethod = 'oauth' | 'helix-oauth';
+
+/** `act.sub` of a token's claims (RFC 8693 §4.1), when it is a non-empty string. */
+function actorOf(claims: Record<string, unknown>): string | undefined {
+  const act = claims['act'];
+  if (typeof act !== 'object' || act === null || Array.isArray(act)) return undefined;
+  const sub = (act as Record<string, unknown>)['sub'];
+  return typeof sub === 'string' && sub.length > 0 ? sub : undefined;
 }
 
 /** `cnf.jkt` of a token's claims (JWT or introspection response), when it is a non-empty string. */
@@ -101,6 +124,12 @@ export interface OAuthIssuerOptions {
    * default: not every authorization server sets it.
    */
   requireAccessTokenType?: boolean;
+  /**
+   * `helix-oauth` marks HelixID's own authorization server (set by
+   * `helixOAuth()`): its callers are the Helix-held agent in `act.sub`,
+   * verified agents. Default `oauth`.
+   */
+  authMethod?: OAuthAuthMethod;
   /** Injectable for tests. */
   fetch?: typeof fetch;
 }
@@ -210,6 +239,7 @@ function checkStandardClaims(
     /** RFC 7662 makes `sub` optional: a client-credentials token may carry only `client_id`. */
     subFromClientId?: boolean;
     scopeClaims?: string[] | undefined;
+    authMethod?: OAuthAuthMethod | undefined;
   },
 ): AuthResult {
   const now = nowSeconds();
@@ -239,12 +269,19 @@ function checkStandardClaims(
         : undefined;
   if (sub === undefined) throw invalid('Token has no subject');
   const cnfJkt = cnfJktOf(claims);
+  const actor = actorOf(claims);
+  const authMethod = options.authMethod ?? 'oauth';
+  const grant = claims['helix_grant'];
   return {
     sub,
     scopes: parseScopes(claims, options.scopeClaims),
     ...(typeof clientId === 'string' ? { clientId } : {}),
     ...(cnfJkt === undefined ? {} : { cnfJkt }),
     claims,
+    issuer: options.issuer,
+    authMethod,
+    ...(actor === undefined ? {} : { actor }),
+    ...(authMethod === 'helix-oauth' && typeof grant === 'string' && grant.length > 0 ? { credentialId: grant } : {}),
   };
 }
 
@@ -368,6 +405,7 @@ export function createJwtValidator(options: OAuthJwtOptions): (token: string) =>
       requireExp: true,
       requireAud: true,
       scopeClaims: options.scopeClaims,
+      authMethod: options.authMethod,
     });
   };
 }
@@ -458,6 +496,7 @@ export function createIntrospectionValidator(
         requireAud,
         subFromClientId: true,
         scopeClaims: options.scopeClaims,
+        authMethod: options.authMethod,
       });
     } catch (err) {
       if (err instanceof MCPAuthError) throw new ActiveTokenRejectedError(err.code, err.message);
@@ -487,6 +526,18 @@ function peekJwt(token: string): { header: Record<string, unknown>; payload: Rec
   } catch {
     return undefined;
   }
+}
+
+/** The (unverified) `iss` of a token shaped like a JWT, else undefined: only for routing, never for trust. */
+export function jwtIssuerOf(token: string): string | undefined {
+  const iss = peekJwt(token)?.payload['iss'];
+  return typeof iss === 'string' ? iss : undefined;
+}
+
+/** The issuers an `oauth` option trusts, with the kind of caller each one's tokens make. */
+export function oauthIssuersOf(options: OAuthOptions | undefined): Array<{ issuer: string; authMethod: OAuthAuthMethod }> {
+  if (options === undefined) return [];
+  return (Array.isArray(options) ? options : [options]).map((entry) => ({ issuer: entry.issuer, authMethod: entry.authMethod ?? 'oauth' }));
 }
 
 type Validator = (token: string) => Promise<AuthResult>;

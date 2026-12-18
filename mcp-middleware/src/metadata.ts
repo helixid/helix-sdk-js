@@ -81,6 +81,8 @@ const MAPPED: Record<string, { status: number; error: string }> = {
   // Story C-C: verified, but below the tool's minimum Card level (RFC 9470's step-up error).
   PROOF_LEVEL_INSUFFICIENT: { status: 401, error: 'insufficient_user_authentication' },
   OAUTH_TOKEN_INVALID: { status: 401, error: 'invalid_token' },
+  // A provider's own key that its `legacy.validate` hook did not accept.
+  LEGACY_KEY_INVALID: { status: 401, error: 'invalid_token' },
   CREDENTIAL_CONFLICT: { status: 400, error: 'invalid_request' },
   INSUFFICIENT_SCOPE: { status: 403, error: 'insufficient_scope' },
   TOOL_NOT_PERMITTED: { status: 403, error: 'insufficient_scope' },

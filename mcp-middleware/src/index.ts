@@ -4,8 +4,11 @@ export { DEFAULT_OPEN_METHODS, RESOURCE_METHODS, PROMPT_METHODS } from './gate.j
 export { helixMcpGate } from './http-gate.js';
 export type { HelixMcpGate, HelixMcpGateOptions, HelixMcpRequestState, GatedRequest, GateNext } from './http-gate.js';
 export type { MCPMiddleware, AuthorizedCaller as MiddlewareCaller } from './middleware.js';
+// One principal for every way in: KYA-OS, HelixID OAuth, third-party OAuth, the provider's own keys.
+export { VERIFIED_AUTH_METHODS, principalOf } from './principal.js';
+export type { HelixPrincipal, PrincipalAuthMethod, PrincipalSource } from './principal.js';
 export { createJwtValidator, createIntrospectionValidator, createOAuthValidator, cnfJktOf } from './oauth.js';
-export { createMcpAuditTrail, McpAuditTrail, ToolCallAudit } from './audit.js';
+export { createMcpAuditTrail, McpAuditTrail, ToolCallAudit, AUTH_VERIFICATION_PREFIX, authVerificationCode } from './audit.js';
 // The audit the gate sends by itself: api.helixid.dev, and HELIX_API_URL when it differs.
 export { AUDIT_OK_LINE, HELIX_AUDIT_API_URL, createGateAudit, helixAuditUrls } from './gate-audit.js';
 export type { GateAudit, GateAuditCheck, GateAuditLog, GateAuditOptions, GateAuditSettings } from './gate-audit.js';
@@ -14,7 +17,7 @@ export type { ServeIdentityOptions, ServedIdentity } from './identity.js';
 export { DEFAULT_TRUSTED_ISSUERS } from './credentials.js';
 export type { TrustedIssuers } from './credentials.js';
 export { isTrustedIssuer, attestationTrust } from './trusted-issuers.js';
-export { auth0, entra, keycloak, okta } from './providers.js';
+export { auth0, entra, helixOAuth, keycloak, okta } from './providers.js';
 export type { ProviderIntrospection } from './providers.js';
 export {
   buildProtectedResourceMetadata,
@@ -30,8 +33,8 @@ export * from './service-login-consent.js';
 export * from './helix-oauth-login.js';
 export * from './resume-token-store.js';
 export * from './resume-token-store-env.js';
-export type { MCPMiddlewareOptions, MiddlewareVerifierOptions, MCPToolCall } from './types.js';
-export type { AuthResult, OAuthJwtOptions, OAuthIssuerOptions, OAuthIntrospectionOptions, OAuthOptions } from './oauth.js';
+export type { MCPMiddlewareOptions, MiddlewareVerifierOptions, MCPToolCall, LegacyAuthOptions, LegacyCredential, LegacyPrincipal } from './types.js';
+export type { AuthResult, OAuthAuthMethod, OAuthJwtOptions, OAuthIssuerOptions, OAuthIntrospectionOptions, OAuthOptions } from './oauth.js';
 export type {
   AuditSink,
   ToolAuditEvent,

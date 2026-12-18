@@ -328,7 +328,9 @@ export function helixMcpGate(options: HelixMcpGateOptions): HelixMcpGate {
           // a credential, when sent, must be good and makes the session an authenticated one.
           if (carriesCredential(req.headers, meta)) {
             try {
-              authenticatedAgentDid = (await guard.authorize(toolCall)).agentDid;
+              const caller = await guard.authorize(toolCall);
+              // Only a KYA-OS credential authenticates a KYA-OS session: the agent signs its own requests.
+              authenticatedAgentDid = caller.authMethod === 'kyaos' ? caller.agentDid : undefined;
             } catch (error) {
               await refuse(error);
               return;
