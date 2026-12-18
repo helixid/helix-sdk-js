@@ -183,7 +183,7 @@ const AUTHORIZATION_SOURCE: Record<Exclude<ToolAuditEvent['authMethod'], 'none'>
 };
 
 /** The guard's own denials of an identified caller; any other reason a KYA-OS caller is denied with is the local verifier's. */
-const GUARD_REASONS: ReadonlySet<string> = new Set(['tool is not in toolScopes', 'resource is not in resourceScopes', 'prompt is not in promptScopes', 'insufficient scope', 'needs_authorization']);
+const GUARD_REASONS: ReadonlySet<string> = new Set(['tool is not in toolScopes', 'resource is not in resourceScopes', 'prompt is not in promptScopes', 'insufficient scope', 'needs_authorization', 'credentials required']);
 
 /**
  * `KYAOS_PROOF_<level>`, with `_CACHED` when the verifier did not read every

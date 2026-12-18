@@ -46,6 +46,14 @@ export interface MCPToolCall {
   [key: string]: unknown;
 }
 
+/** What a caller refused for `credentialsRequired` is told. */
+export interface UpgradeOptions {
+  /** Plain text, at most 300 characters; default `DEFAULT_UPGRADE_MESSAGE`. */
+  message?: string;
+  /** An https page explaining how to connect as a verified agent. */
+  url?: string;
+}
+
 /** A provider's own credential as the guard found it, for `legacy.validate`. */
 export interface LegacyCredential {
   /** The header it came in, lower-cased (`authorization`, `x-api-key`, ...). */
@@ -140,7 +148,18 @@ export interface MCPMiddlewareOptions {
    * the call needs a chain, such as the user's consent, and with `needsAuthorization` a call without
    * one is answered with the consent challenge.
    */
-  tools?: Record<string, { minimumLevel?: MinimumLevel; requireDelegation?: boolean }>;
+  tools?: Record<string, { minimumLevel?: MinimumLevel; requireDelegation?: boolean; credentialsRequired?: boolean }>;
+  /**
+   * Refuse callers that are not verified agents: a provider's key (`legacy`)
+   * or a third-party OAuth token. A KYA-OS caller or a HelixID OAuth agent
+   * (`helixOAuth`) passes. Default false; `tools[name].credentialsRequired`
+   * overrides it per tool (true to mark one tool, false to exempt one).
+   * Checked after the scopes; a refusal is a 401
+   * `insufficient_user_authentication` carrying the `upgrade` message.
+   */
+  credentialsRequired?: boolean;
+  /** What a `credentialsRequired` refusal tells the caller: a message (default `DEFAULT_UPGRADE_MESSAGE`) and a page about moving over. */
+  upgrade?: UpgradeOptions;
   /** Whether L3-minus (a proof with no token `cnf` to fuse with, §8.6) satisfies an `L3` minimum; default true. */
   l3MinusSatisfiesL3?: boolean;
   /** This server's own DID: the proof audience. `serviceDid` is the same setting under its current name. */

@@ -24,7 +24,9 @@ export {
   protectedResourceMetadataUrl,
   toHttpErrorResponse,
 } from './metadata.js';
-export { MCPAuthError, ProofError, LevelError, ToolScopeError, AuthorizationServerUnavailableError } from './errors.js';
+export { MCPAuthError, ProofError, LevelError, ToolScopeError, AuthorizationServerUnavailableError, CredentialsRequiredError } from './errors.js';
+// Per-tool "credentials required": a verified agent (KYA-OS or HelixID OAuth), not a provider key or third-party token.
+export { CREDENTIALS_REQUIRED_REASON, DEFAULT_UPGRADE_MESSAGE, credentialsRequiredFor } from './credentials-required.js';
 // KYA-OS signed needs_authorization and resume (story L3-E).
 export * from './needs-authorization.js';
 export * from './helix-consent.js';
@@ -33,7 +35,7 @@ export * from './service-login-consent.js';
 export * from './helix-oauth-login.js';
 export * from './resume-token-store.js';
 export * from './resume-token-store-env.js';
-export type { MCPMiddlewareOptions, MiddlewareVerifierOptions, MCPToolCall, LegacyAuthOptions, LegacyCredential, LegacyPrincipal } from './types.js';
+export type { MCPMiddlewareOptions, MiddlewareVerifierOptions, MCPToolCall, LegacyAuthOptions, LegacyCredential, LegacyPrincipal, UpgradeOptions } from './types.js';
 export type { AuthResult, OAuthAuthMethod, OAuthJwtOptions, OAuthIssuerOptions, OAuthIntrospectionOptions, OAuthOptions } from './oauth.js';
 export type {
   AuditSink,

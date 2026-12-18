@@ -1,10 +1,11 @@
 import { auditFailureWarner, kyaos } from '@helixid/sdk-js';
 import type { ToolAuditEvent } from './audit.js';
 import { extractCredential } from './credentials.js';
-import { AuthorizationServerUnavailableError, LevelError, MCPAuthError, ProofError, ToolScopeError } from './errors.js';
+import { AuthorizationServerUnavailableError, CredentialsRequiredError, LevelError, MCPAuthError, ProofError, ToolScopeError } from './errors.js';
+import { CREDENTIALS_REQUIRED_REASON, assertCredentialsPolicy, credentialsRequiredFor } from './credentials-required.js';
 import { assertLevelPolicy, derivedLevelOf, meetsMinimumLevel, minimumLevelFor, type MinimumLevel } from './level.js';
 import { cnfJktOf, createOAuthValidator, jwtIssuerOf, oauthIssuersOf, type AuthResult } from './oauth.js';
-import { principalOf, type HelixPrincipal } from './principal.js';
+import { VERIFIED_AUTH_METHODS, principalOf, type HelixPrincipal, type PrincipalAuthMethod } from './principal.js';
 import { challengeFor, consentFailureOf, resumeRetry } from './needs-authorization-guard.js';
 import type { LegacyCredential, LegacyPrincipal, MCPToolCall, MCPMiddlewareOptions } from './types.js';
 import { createLocalVerifier, type LocalVerifier } from './verify-locally.js';
@@ -88,6 +89,8 @@ export function helixidMCPMiddleware(options: MCPMiddlewareOptions): MCPMiddlewa
   // Story C-C: the minimum Card level per tool, checked after the scopes. A typo in a level throws here, never lowers a bar.
   const levelPolicy = { minimumLevel: options.minimumLevel, tools: options.tools, l3MinusSatisfiesL3: options.l3MinusSatisfiesL3 };
   assertLevelPolicy(levelPolicy);
+  // Which tools need a verified agent (KYA-OS or HelixID OAuth), and what everyone else is told.
+  const upgrade = assertCredentialsPolicy(options);
   const serviceDid = options.serviceDid ?? options.expectedTargetService;
   // The verifier runs in-process (story F-2): nothing here ever asks the Helix API about a credential.
   const localVerifier: LocalVerifier | undefined =
@@ -461,6 +464,13 @@ export function helixidMCPMiddleware(options: MCPMiddlewareOptions): MCPMiddlewa
       if (challenge !== undefined) throw challenge;
       await audit(ctx, caller, { scope: missing, reason: 'insufficient scope' });
       throw new ToolScopeError(missing, required);
+    }
+
+    // A tool that needs a verified agent refuses a provider's key or a third-party token, after the scopes
+    // (so a caller missing a scope learns that first), with the message that tells it how to upgrade.
+    if (credentialsRequiredFor(options, toolName) && !VERIFIED_AUTH_METHODS.includes(caller.authMethod as PrincipalAuthMethod)) {
+      await audit(ctx, caller, { reason: 'credentials required', reasonCode: CREDENTIALS_REQUIRED_REASON });
+      throw new CredentialsRequiredError(upgrade, caller.authMethod);
     }
 
     // The level, after the scopes (story C-C): how sure we are the caller is that agent right now.

@@ -7,6 +7,7 @@ export type MCPAuthErrorCode =
   | 'CREDENTIAL_CONFLICT'
   | 'OAUTH_TOKEN_INVALID'
   | 'LEGACY_KEY_INVALID'
+  | 'CREDENTIALS_REQUIRED'
   | 'TOOL_NOT_PERMITTED'
   | 'RESOURCE_NOT_PERMITTED'
   | 'PROMPT_NOT_PERMITTED';
@@ -15,6 +16,7 @@ const STATUS: Record<MCPAuthErrorCode, number> = {
   CREDENTIAL_CONFLICT: 400,
   OAUTH_TOKEN_INVALID: 401,
   LEGACY_KEY_INVALID: 401,
+  CREDENTIALS_REQUIRED: 401,
   TOOL_NOT_PERMITTED: 403,
   RESOURCE_NOT_PERMITTED: 403,
   PROMPT_NOT_PERMITTED: 403,
@@ -34,6 +36,25 @@ export class MCPAuthError extends Error {
     this.name = 'MCPAuthError';
     this.code = code;
     this.httpStatus = STATUS[code];
+  }
+}
+
+/**
+ * The tool (or method) needs a verified agent and the caller is not one: a
+ * provider's own key or a third-party OAuth token (`credentialsRequired`).
+ * Answered 401 `insufficient_user_authentication` with the upgrade message,
+ * so an MCP client can sign in through HelixID and retry.
+ */
+export class CredentialsRequiredError extends MCPAuthError {
+  public readonly upgrade: { message: string; url?: string };
+  /** How the refused caller got in (`legacy`, `oauth`). */
+  public readonly authMethod: string;
+
+  constructor(upgrade: { message: string; url?: string | undefined }, authMethod: string) {
+    super('CREDENTIALS_REQUIRED', upgrade.message);
+    this.name = 'CredentialsRequiredError';
+    this.upgrade = { message: upgrade.message, ...(upgrade.url === undefined ? {} : { url: upgrade.url }) };
+    this.authMethod = authMethod;
   }
 }
 
