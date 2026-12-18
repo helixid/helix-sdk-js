@@ -161,6 +161,33 @@ describe('the consent pass: the service hands its logged-in user to Helix', () =
     await expect(consent.signConsentPass({ helixUrl: HELIX, signer, requestId: 'r', serviceUserId: '' })).rejects.toThrow(/logged-in user/);
   });
 
+  it('signs an OAuth login assertion for one authorization and one user, short-lived, the login endpoint as its audience', async () => {
+    const signer = didKeySigner();
+    const now = Date.parse('2026-12-01T10:00:00Z');
+    const assertion = await consent.signOAuthLoginAssertion({ helixUrl: `${HELIX}/`, signer, authorizationId: 'az-1', serviceUserId: 'ada', now });
+
+    expect(readJwsHeader(assertion).typ).toBe(consent.OAUTH_LOGIN_TYP);
+    expect(consent.OAUTH_LOGIN_TYP).toBe('helix-oauth-login+jwt');
+    const { payload } = await verifyJwsByKid(assertion, async (did: string) => didKeyDocument(did) as never, { expectedDid: signer.did });
+    expect(payload).toMatchObject({ iss: signer.did, aud: `${HELIX}/oauth/authorize/login`, authorizationId: 'az-1', serviceUserId: 'ada', iat: now / 1000, exp: now / 1000 + 120 });
+    expect(typeof (payload as { jti?: unknown }).jti).toBe('string');
+    const shorter = await consent.signOAuthLoginAssertion({ helixUrl: HELIX, signer, authorizationId: 'az-1', serviceUserId: 'ada', ttlSeconds: 30, now });
+    expect(JSON.parse(Buffer.from(shorter.split('.')[1]!, 'base64url').toString()).exp).toBe(now / 1000 + 30);
+    expect(consent.oauthLoginUrl(`${HELIX}//`, 'a.b+c')).toBe(`${HELIX}/oauth/authorize/login?assertion=a.b%2Bc`);
+    expect(consent.OAUTH_AUTHORIZATION_PARAM).toBe('helix_authorization');
+  });
+
+  it('refuses an OAuth login assertion Helix would refuse', async () => {
+    const signer = didKeySigner();
+    for (const ttlSeconds of [0, 121, 1.5]) {
+      await expect(consent.signOAuthLoginAssertion({ helixUrl: HELIX, signer, authorizationId: 'a', serviceUserId: 'ada', ttlSeconds })).rejects.toThrow(/ttlSeconds/);
+    }
+    await expect(consent.signOAuthLoginAssertion({ helixUrl: HELIX, signer, authorizationId: '', serviceUserId: 'ada' })).rejects.toThrow(/helix_authorization/);
+    for (const serviceUserId of ['', 'x'.repeat(257)]) {
+      await expect(consent.signOAuthLoginAssertion({ helixUrl: HELIX, signer, authorizationId: 'a', serviceUserId })).rejects.toThrow(/logged-in user/);
+    }
+  });
+
   it('builds the page URL the service redirects to, with the pass in its query', () => {
     expect(consent.consentPageUrl(`${HELIX}//`, 'a/b')).toBe(`${HELIX}/consent/a%2Fb`);
     expect(consent.consentPageUrl(HELIX, 'req-1', 'x.y+z')).toBe(`${HELIX}/consent/req-1?pass=x.y%2Bz`);

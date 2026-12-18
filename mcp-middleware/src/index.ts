@@ -26,6 +26,8 @@ export { MCPAuthError, ProofError, LevelError, ToolScopeError, AuthorizationServ
 export * from './needs-authorization.js';
 export * from './helix-consent.js';
 export * from './service-login-consent.js';
+// Sign-in for MCP clients using HelixID as their OAuth authorization server: the provider's login page.
+export * from './helix-oauth-login.js';
 export * from './resume-token-store.js';
 export * from './resume-token-store-env.js';
 export type { MCPMiddlewareOptions, MiddlewareVerifierOptions, MCPToolCall } from './types.js';
