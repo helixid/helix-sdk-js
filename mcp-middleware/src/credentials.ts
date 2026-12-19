@@ -16,7 +16,8 @@ import { MCPAuthError } from './errors.js';
  */
 export type ExtractedCredential =
   | { kind: 'proof'; proof: unknown; chain: unknown; bearer?: string }
-  | { kind: 'oauth'; token: string };
+  | { kind: 'oauth'; token: string }
+  | { kind: 'legacy'; header: string; scheme?: string; value: string };
 
 /**
  * KYA-OS story C-B: which issuers' capability attestations a verifier counts.
@@ -55,15 +56,28 @@ function readHeaderValues(headers: HeadersLike | undefined, name: string): strin
  * `Authorization: Bearer <token>` alone for OAuth. Tool arguments are never
  * read.
  *
+ * With `legacyHeaders` (the `legacy` option's headers), a provider's own key
+ * is found too: in one of those headers, or, when they include
+ * `authorization`, as an `Authorization` value in another scheme (or none).
+ * A bearer token stays `oauth` here; the guard decides whether it is a legacy
+ * key or an OAuth token.
+ *
  * Ambiguity is rejected, never resolved by picking one: two Authorization
- * headers, or a chain without a proof together with a bearer token (two
- * unrelated callers), throw CREDENTIAL_CONFLICT.
+ * headers, a chain without a proof together with a bearer token (two
+ * unrelated callers), two values of a legacy header, two legacy headers, or
+ * a legacy key beside any other credential throw CREDENTIAL_CONFLICT.
  */
-export function extractCredential(input: {
-  headers?: HeadersLike | undefined;
-  _meta?: Record<string, unknown> | undefined;
-}): ExtractedCredential | undefined {
+export function extractCredential(
+  input: {
+    headers?: HeadersLike | undefined;
+    _meta?: Record<string, unknown> | undefined;
+  },
+  options: { legacyHeaders?: readonly string[] | undefined } = {},
+): ExtractedCredential | undefined {
+  const legacyHeaders = (options.legacyHeaders ?? []).map((name) => name.toLowerCase());
+  const legacyAuthorization = legacyHeaders.includes('authorization');
   let bearer: string | undefined;
+  let legacy: Extract<ExtractedCredential, { kind: 'legacy' }> | undefined;
 
   const authorization = readHeaderValues(input.headers, 'authorization');
   if (authorization.length > 1) {
@@ -72,11 +86,28 @@ export function extractCredential(input: {
   const authValue = authorization[0];
   if (authValue !== undefined) {
     const match = /^(\S+)\s+(\S+)$/.exec(authValue);
-    if (!match) {
+    if (match && (match[1] as string).toLowerCase() === BEARER_SCHEME) {
+      bearer = match[2] as string;
+    } else if (legacyAuthorization && match) {
+      legacy = { kind: 'legacy', header: 'authorization', scheme: match[1] as string, value: match[2] as string };
+    } else if (legacyAuthorization && /^\S+$/.test(authValue) && authValue.toLowerCase() !== BEARER_SCHEME) {
+      // A bare key with no scheme, as some providers' clients send it.
+      legacy = { kind: 'legacy', header: 'authorization', value: authValue };
+    } else if (!match) {
       throw new MCPAuthError('CREDENTIAL_CONFLICT', 'Malformed Authorization header');
     }
-    if ((match[1] as string).toLowerCase() === BEARER_SCHEME) bearer = match[2] as string;
     // Any other scheme is not ours; treated as no credential.
+  }
+
+  for (const name of legacyHeaders) {
+    if (name === 'authorization') continue;
+    const values = readHeaderValues(input.headers, name);
+    if (values.length === 0) continue;
+    if (values.length > 1) throw new MCPAuthError('CREDENTIAL_CONFLICT', `Multiple ${name} headers were provided`);
+    if (legacy !== undefined || bearer !== undefined) {
+      throw new MCPAuthError('CREDENTIAL_CONFLICT', `An API key in ${name} and another credential were both provided; send one`);
+    }
+    legacy = { kind: 'legacy', header: name, value: values[0] as string };
   }
 
   const proof = kyaos.verifier.readRequestProof(input._meta);
@@ -85,8 +116,11 @@ export function extractCredential(input: {
     throw new MCPAuthError('CREDENTIAL_CONFLICT', 'A delegation chain without a request proof and an OAuth bearer token were both provided; send one');
   }
   if (proof !== undefined || chain !== undefined) {
+    if (legacy !== undefined) {
+      throw new MCPAuthError('CREDENTIAL_CONFLICT', 'An API key and a KYA-OS request proof or chain were both provided; send one');
+    }
     return { kind: 'proof', proof, chain, ...(bearer === undefined ? {} : { bearer }) };
   }
   if (bearer !== undefined) return { kind: 'oauth', token: bearer };
-  return undefined;
+  return legacy;
 }

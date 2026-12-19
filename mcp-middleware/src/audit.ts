@@ -20,8 +20,10 @@
  * a destination of your own.
  *
  * No event ever holds tool arguments, a response, a bearer token or a credential. An
- * OAuth subject enters only as a keyed commitment under a key the trail
- * holds; a tool name is withheld unless `includeToolNames` is set.
+ * OAuth subject or a legacy key's owner enters only as a keyed commitment
+ * under a key the trail holds; a tool name is withheld unless
+ * `includeToolNames` is set. Every authorization decision names how the
+ * caller got in, as `authorization.verificationCode` `auth:<method>`.
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -58,8 +60,11 @@ export interface ToolAuditEvent {
   event: 'AUTHZ_GRANTED' | 'AUTHZ_DENIED';
   result: 'allowed' | 'denied';
   timestamp: string;
-  /** `none`: a refusal of a caller the guard could not identify (no credential, a bad token, a refused proof naming no DID). */
-  authMethod: 'kyaos' | 'oauth' | 'none';
+  /**
+   * How the caller got in (`kyaos`, `helix-oauth`, `oauth`, `legacy`). `none`: a refusal of a caller the guard
+   * could not identify (no credential, a bad token or key, a refused proof naming no DID).
+   */
+  authMethod: 'kyaos' | 'helix-oauth' | 'oauth' | 'legacy' | 'none';
   /** The JSON-RPC method (`tools/call`, `resources/read`, ...). */
   method?: string;
   /** `resources/*`: the resource URI. */
@@ -93,6 +98,12 @@ export interface ToolAuditEvent {
   requiredLevel?: 'L1' | 'L2' | 'L3';
   /** OAuth callers: the token's `sub`. Never recorded as such; see `McpAuditTrail`. */
   oauthSubject?: string;
+  /** OAuth callers: the token's `client_id`. Not recorded by `McpAuditTrail` (the typed events have no member for it). */
+  clientId?: string;
+  /** HelixID OAuth callers: the consent grant the token rests on, recorded as the decision's `grantRef`. */
+  credentialId?: string;
+  /** Legacy callers: the key's owner as the provider named it. Never recorded as such; see `McpAuditTrail`. */
+  legacyPrincipal?: string;
   toolName?: string;
   /** The scope that was required (on denial, the one that was missing). */
   requiredScope?: string;
@@ -129,7 +140,7 @@ export interface McpAuditTrailOptions {
   tenantRef?: PartyRef;
   /** Record tool names (`action.name`). Default false. */
   includeToolNames?: boolean;
-  /** The key OAuth subjects are committed under; default 32 random bytes per trail. */
+  /** The key OAuth subjects and legacy key owners are committed under; default 32 random bytes per trail. */
   oauthSubjectKey?: Uint8Array;
   /** Milliseconds since the epoch; default `Date.now`. */
   clock?: () => number;
@@ -153,9 +164,26 @@ interface ToolCallState {
 }
 
 const OAUTH_SUBJECT_KEY_ID = 'oauth-subject-v1';
+const LEGACY_PRINCIPAL_KEY_ID = 'legacy-principal-v1';
+
+/** The prefix of the `authorization.verificationCode` that names how an identified caller got in. */
+export const AUTH_VERIFICATION_PREFIX = 'auth:';
+
+/** `auth:<method>`: the verification code of every authorization decision of an identified caller. */
+export function authVerificationCode(authMethod: Exclude<ToolAuditEvent['authMethod'], 'none'>): string {
+  return `${AUTH_VERIFICATION_PREFIX}${authMethod}`;
+}
+
+/** Where each kind of caller's authority comes from, as the decision's `authorization.source`. */
+const AUTHORIZATION_SOURCE: Record<Exclude<ToolAuditEvent['authMethod'], 'none'>, AuthorizationEvidence['source']> = {
+  kyaos: 'delegation',
+  'helix-oauth': 'grant',
+  oauth: 'policy',
+  legacy: 'policy',
+};
 
 /** The guard's own denials of an identified caller; any other reason a KYA-OS caller is denied with is the local verifier's. */
-const GUARD_REASONS: ReadonlySet<string> = new Set(['tool is not in toolScopes', 'resource is not in resourceScopes', 'prompt is not in promptScopes', 'insufficient scope', 'needs_authorization']);
+const GUARD_REASONS: ReadonlySet<string> = new Set(['tool is not in toolScopes', 'resource is not in resourceScopes', 'prompt is not in promptScopes', 'insufficient scope', 'needs_authorization', 'credentials required']);
 
 /**
  * `KYAOS_PROOF_<level>`, with `_CACHED` when the verifier did not read every
@@ -272,6 +300,11 @@ export class McpAuditTrail {
   /** The actor an OAuth subject is recorded as: a keyed commitment, never the subject itself. */
   oauthActor(subject: string): PartyRef {
     return { kind: 'keyed_commitment', value: keyedCommitmentValue(this.oauthSubjectKey, subject), keyId: OAUTH_SUBJECT_KEY_ID };
+  }
+
+  /** The actor a legacy key's owner is recorded as: a keyed commitment of `legacy:<principalId>`, never the id (or the key). */
+  legacyActor(principalId: string): PartyRef {
+    return { kind: 'keyed_commitment', value: keyedCommitmentValue(this.oauthSubjectKey, `legacy:${principalId}`), keyId: LEGACY_PRINCIPAL_KEY_ID };
   }
 
   session(phase: SessionPhase, options: { succeeded: boolean; reasonCode?: string; context?: McpAuditContext }): Promise<AuditTrailEntry> {
@@ -448,7 +481,11 @@ export class McpAuditTrail {
    * code also names L3-minus and an unfused `cnf`, and a call below the tool's
    * minimum level is `proof.verified` then `authorization.denied` with reason
    * `proof_level_insufficient`. An OAuth caller: only the
-   * authorization event, with the subject as a keyed commitment.
+   * authorization event, with the subject as a keyed commitment. A HelixID
+   * OAuth caller: only the authorization event, its agent DID the actor and
+   * its consent grant the `grantRef` (source `grant`). A legacy caller: only
+   * the authorization event, its owner as a keyed commitment. Every decision
+   * of an identified caller carries `verificationCode: auth:<method>`.
    */
   toolAuditSink(): AuditSink {
     return async (event: ToolAuditEvent): Promise<void> => {
@@ -482,7 +519,14 @@ export class McpAuditTrail {
         });
       }
       const decision: AuthorizationEvidence['decision'] = allowed ? 'allowed' : 'denied';
-      const authorization: AuthorizationEvidence = { source: kyaos ? 'delegation' : 'policy', decision, ...(scopeId !== undefined ? { scopeId } : {}) };
+      // How the caller got in rides in the decision itself: the source of its authority and `auth:<method>`.
+      const authorization: AuthorizationEvidence = {
+        source: AUTHORIZATION_SOURCE[event.authMethod],
+        decision,
+        ...(scopeId !== undefined ? { scopeId } : {}),
+        ...(event.authMethod === 'helix-oauth' && event.credentialId !== undefined ? { grantRef: event.credentialId } : {}),
+        verificationCode: authVerificationCode(event.authMethod),
+      };
       const context: McpAuditContext = { ...base, authorization };
       if (allowed) {
         await this.authorization('approved', { outcome: 'succeeded', context, ...(toolName !== undefined ? { toolName } : {}) });
@@ -508,6 +552,7 @@ export class McpAuditTrail {
 
   private actorOf(event: ToolAuditEvent): PartyRef | undefined {
     if (event.authMethod === 'oauth') return event.oauthSubject !== undefined ? this.oauthActor(event.oauthSubject) : undefined;
+    if (event.authMethod === 'legacy') return event.legacyPrincipal !== undefined ? this.legacyActor(event.legacyPrincipal) : undefined;
     return event.agentDid !== undefined ? pairwiseDid(event.agentDid) : undefined;
   }
 

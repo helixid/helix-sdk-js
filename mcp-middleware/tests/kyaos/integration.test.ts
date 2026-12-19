@@ -15,7 +15,10 @@ describe('helixidMCPMiddleware().authorize', () => {
       toolScopes: { lookup_order: ['orders:read'] },
     });
     const toolCall = { name: 'lookup_order', headers: { authorization: 'Bearer ok' } };
-    expect(await guard.authorize(toolCall)).toEqual({ authMethod: 'oauth', scopes: ['orders:read'], oauthSubject: 'agent-1' });
+    expect(await guard.authorize(toolCall)).toEqual({
+      authMethod: 'oauth', scopes: ['orders:read'], oauthSubject: 'agent-1',
+      principal: { authMethod: 'oauth', id: 'oauth:#agent-1', verifiedAgent: false, scopes: ['orders:read'], subject: 'agent-1' },
+    });
     await expect(guard(toolCall)).resolves.toBe(toolCall);
     await expect(guard.authorize({ name: 'refund_order', headers: { authorization: 'Bearer ok' } })).rejects.toMatchObject({ code: 'TOOL_NOT_PERMITTED' });
     expect(middleware.helixidMCPMiddleware).toBe(helixidMCPMiddleware);

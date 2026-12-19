@@ -122,6 +122,39 @@ you trust has to be yours.
 For credentials no standard describes (your own API keys presented as bearers), use a `validateOAuthToken` callback
 (see `DEMO_MODE` in `src/main.ts`).
 
+## Three ways in: HelixID OAuth, your own keys, and tools for verified agents only
+
+MCP clients with no SDK can connect as verified agents through HelixID's OAuth authorization server. Register this
+server at your Helix API as an OAuth resource (`POST /v1/oauth/resources`: the resource `MCP_RESOURCE`, this service's
+DID, its scopes, and `http://localhost:3700/oauth/login` as the `loginUrl`), then:
+
+```bash
+SERVICE_DID=did:web:orders.example SERVICE_SIGNING_KEY=<hex> \
+HELIX_OAUTH_URL=http://localhost:3000 HELIX_OAUTH_LOGIN_USERS=ada:ada-password \
+LEGACY_API_KEYS='{"demo-legacy-key-0123456789":{"principal":"acme","scopes":["orders:read","orders:admin"]}}' \
+CREDENTIALS_REQUIRED_TOOLS=refund_order \
+pnpm --filter @helixid/example-mcp-order-management start
+```
+
+- `HELIX_OAUTH_URL`: Helix tokens are accepted for `MCP_RESOURCE`, and the RFC 9728 metadata names HelixID as the
+  authorization server. An MCP client that gets a 401 follows it: metadata → HelixID → client registration → the
+  browser to `/oauth/login` here (`HELIX_OAUTH_LOGIN_USERS` are its demo accounts) → HelixID's consent page → a token.
+  There is no default: set it to your local server for development.
+- `LEGACY_API_KEYS`: this service's own keys, sent in `x-api-key` (or `LEGACY_API_KEY_HEADER`). They keep working while
+  clients move over; only their sha256 digests are kept.
+- `CREDENTIALS_REQUIRED_TOOLS=refund_order`: the legacy key can still look an order up, but a refund needs a verified
+  agent (KYA-OS or HelixID OAuth):
+
+```bash
+curl -s -X POST localhost:3700/mcp -H 'content-type: application/json' -H 'x-api-key: demo-legacy-key-0123456789' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"refund_order","arguments":{"orderId":"ORD-1001","reason":"damaged"}}}'
+# 401, WWW-Authenticate: Bearer error="insufficient_user_authentication", ...
+# {"error":"insufficient_user_authentication","error_description":"...","upgrade":{"message":"...","authorization_servers":["http://localhost:3000"]}}
+```
+
+Every decision is audited with how the caller got in (`auth:legacy`, `auth:helix-oauth`, ...), which HelixID's account
+audit view counts as key-based and verified calls.
+
 ## How it is wired (`src/app.ts`)
 
 The gate is `@helixid/mcp-middleware`'s one-line `helixMcpGate`, in front of the MCP transport:
@@ -173,6 +206,12 @@ received. The tools themselves (`src/orders.ts`) contain no auth code.
 | `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_SECRET` | none | With `OAUTH_ISSUER`: check tokens by RFC 7662 introspection (opaque tokens) |
 | `OAUTH_JWKS_URI`, `OAUTH_INTROSPECTION_URL` | from metadata | Give the endpoints explicitly and skip discovery |
 | `OAUTH_ISSUERS` | none | JSON array of trusted tenants: provider presets (`entra`, `auth0`, `okta`, `keycloak`) or `{ issuer, ... }` |
+| `HELIX_OAUTH_URL` | none | The Helix API this server is registered with as an OAuth resource: its tokens are accepted, and it is advertised as the authorization server |
+| `HELIX_OAUTH_LOGIN_USERS` | none | `name:password,...`: the demo accounts `/oauth/login` signs in (needs `SERVICE_DID`, `SERVICE_SIGNING_KEY`); `HELIX_OAUTH_SERVICE_NAME` brands the page |
+| `LEGACY_API_KEYS` | none | JSON: key (16+ characters) to `{ principal, scopes?, label? }`, this service's own keys |
+| `LEGACY_API_KEY_HEADER` | `x-api-key` | Where the keys come; `authorization` takes `Authorization` values |
+| `CREDENTIALS_REQUIRED_TOOLS` | none | Tools only verified agents (KYA-OS, HelixID OAuth) may call, comma-separated, or `*` |
+| `UPGRADE_MESSAGE`, `UPGRADE_URL` | built-in message | What a refused legacy or third-party OAuth caller is told |
 | `DEMO_MODE` | off | `1` accepts `demo-reader` / `demo-admin`; loopback only |
 | `WELL_KNOWN_MCP` | on | KYA-OS discovery at `/.well-known/mcp`; `0` answers 404, `1` makes an unusable `SERVICE_DID` a startup error |
 | `STATUS_LIST_CREDENTIAL` | none | URL of this server's status list credential, advertised in the discovery document |

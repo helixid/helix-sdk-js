@@ -69,7 +69,7 @@ export function claimedDidOf(meta: Record<string, unknown> | undefined, readProo
 }
 
 /** Error codes that refuse the caller (answered 400/401/403), as opposed to a fault of this server. */
-const CALLER_REFUSALS: ReadonlySet<string> = new Set(['PROOF_MISSING', 'PROOF_INVALID', 'OAUTH_TOKEN_INVALID', 'CREDENTIAL_CONFLICT']);
+const CALLER_REFUSALS: ReadonlySet<string> = new Set(['PROOF_MISSING', 'PROOF_INVALID', 'OAUTH_TOKEN_INVALID', 'LEGACY_KEY_INVALID', 'CREDENTIAL_CONFLICT']);
 
 /** The reason code of a refusal of a caller the guard could not identify; undefined for anything else (a server fault). */
 export function refusalCodeOf(error: unknown): string | undefined {

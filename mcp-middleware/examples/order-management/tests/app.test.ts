@@ -8,6 +8,7 @@ import { MemoryAuditSink, generateKeyPair, kyaos, parseAuditEvent, publicKeyToMu
 import { createMcpAuditTrail, type McpAuditTrail } from '@helixid/mcp-middleware';
 import { createOrderServer, type OrderServerOptions } from '../src/app.js';
 import { createOrderStore } from '../src/orders.js';
+import type { ConsentLogin } from '../src/consent-login.js';
 
 const TOKENS: Record<string, { sub: string; scopes: string[] }> = {
   reader: { sub: 'user-reader', scopes: ['orders:read'] },
@@ -103,22 +104,26 @@ describe('order-management sample server', () => {
     expect((await fetch(`${base}/.well-known/did.json`, { method: 'POST' })).status).toBe(404);
   });
 
-  it('hands /consent and /consent/login to the consent login page, and 404s what it does not answer', async () => {
+  it('hands /consent and /consent/login to the consent login page, /oauth/login to the OAuth sign-in, and 404s what they do not answer', async () => {
     const seen: string[] = [];
-    const login = await listen({
-      consentLogin: {
-        handle: async (req, res) => {
-          seen.push(`${req.method} ${req.url}`);
-          if (req.method !== 'GET') return false;
-          res.writeHead(200, { 'content-type': 'text/html' }).end('login');
-          return true;
-        },
+    const page = (paths: string[], body: string): ConsentLogin => ({
+      paths,
+      handle: async (req, res) => {
+        seen.push(`${req.method} ${req.url}`);
+        if (req.method !== 'GET') return false;
+        res.writeHead(200, { 'content-type': 'text/html' }).end(body);
+        return true;
       },
+    });
+    const login = await listen({
+      consentLogin: page(['/consent', '/consent/login'], 'login'),
+      oauthLogin: page(['/oauth/login'], 'oauth login'),
     });
     try {
       expect(await (await fetch(`${login.base}/consent?start=a`)).text()).toBe('login');
       expect((await fetch(`${login.base}/consent/login`, { method: 'POST' })).status).toBe(404);
-      expect(seen).toEqual(['GET /consent?start=a', 'POST /consent/login']);
+      expect(await (await fetch(`${login.base}/oauth/login?helix_authorization=z`)).text()).toBe('oauth login');
+      expect(seen).toEqual(['GET /consent?start=a', 'POST /consent/login', 'GET /oauth/login?helix_authorization=z']);
       // Without a login page, /consent is just another path behind the gate.
       expect((await fetch(`${base}/consent`)).status).toBe(404);
     } finally {

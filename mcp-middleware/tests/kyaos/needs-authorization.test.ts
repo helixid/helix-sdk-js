@@ -248,7 +248,10 @@ describe('the guard with needsAuthorization', () => {
     // A fresh challenge, retried with the hop: the caller gains the granted scope and the call is allowed, audited as granted.
     const again = (await g.authorize(call('refund_order', 'agent')).catch((e: unknown) => e)) as NeedsAuthorizationError;
     const caller = await g.authorize(call('refund_order', 'agent', { orderId: 'ORD-1001', _kyaos_resume: again.challenge.resumeToken, _kyaos_delegation: HOP }));
-    expect(caller).toEqual({ authMethod: 'oauth', scopes: ['orders:read', 'orders:admin'], oauthSubject: AGENT });
+    expect(caller).toEqual({
+      authMethod: 'oauth', scopes: ['orders:read', 'orders:admin'], oauthSubject: AGENT,
+      principal: { authMethod: 'oauth', id: `oauth:#${AGENT}`, verifiedAgent: false, scopes: ['orders:read', 'orders:admin'], subject: AGENT },
+    });
     expect(events.at(-1)).toMatchObject({ event: 'AUTHZ_GRANTED', toolName: 'refund_order', effectiveScopes: ['orders:read', 'orders:admin'] });
     // The token is bound to the agent: another caller cannot spend it.
     const third = (await g.authorize(call('refund_order', 'agent')).catch((e: unknown) => e)) as NeedsAuthorizationError;

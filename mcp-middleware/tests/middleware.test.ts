@@ -33,7 +33,10 @@ describe('helixidMCPMiddleware (proof path)', () => {
     await expect(middleware(call)).resolves.toBe(call);
     expect(middleware.verifier).toBe(verifier);
     const caller = await middleware.authorize({ ...call, _meta: await proofMeta(agent.signer, SERVICE, { name: 'orders.lookup', input: { orderId: 'ORD-1' } }) });
-    expect(caller).toEqual({ authMethod: 'kyaos', scopes: [], agentDid: agent.did, level: 'L1', proofAssurance: 'L3-minus', fresh: true, proofFloor: true });
+    expect(caller).toEqual({
+      authMethod: 'kyaos', scopes: [], agentDid: agent.did, level: 'L1', proofAssurance: 'L3-minus', fresh: true, proofFloor: true,
+      principal: { authMethod: 'kyaos', id: agent.did, verifiedAgent: true, scopes: [], agentDid: agent.did, level: 'L1', proofAssurance: 'L3-minus' },
+    });
     // Under the default minimum (L3, story C-C) the same unattested agent is refused, with the level it came to.
     const strict = helixidMCPMiddleware({ verifier, requiredScopes: [] });
     await expect(strict({ ...call, _meta: await proofMeta(agent.signer, SERVICE, { name: 'orders.lookup', input: { orderId: 'ORD-1' } }) })).rejects.toMatchObject({

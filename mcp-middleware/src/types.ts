@@ -46,6 +46,59 @@ export interface MCPToolCall {
   [key: string]: unknown;
 }
 
+/** What a caller refused for `credentialsRequired` is told. */
+export interface UpgradeOptions {
+  /** Plain text, at most 300 characters; default `DEFAULT_UPGRADE_MESSAGE`. */
+  message?: string;
+  /** An https page explaining how to connect as a verified agent. */
+  url?: string;
+}
+
+/** A provider's own credential as the guard found it, for `legacy.validate`. */
+export interface LegacyCredential {
+  /** The header it came in, lower-cased (`authorization`, `x-api-key`, ...). */
+  header: string;
+  /** `Authorization` only: the scheme (`Bearer`, `ApiKey`, ...), when the value had one. */
+  scheme?: string;
+  /** The credential itself (for `Authorization`, without the scheme). Never logged or audited. */
+  value: string;
+}
+
+/** Who a legacy credential belongs to, as the provider's validator says. */
+export interface LegacyPrincipal {
+  /** A stable id for the key's owner (an account or key id, never the key): audited only as a keyed commitment. */
+  principalId: string;
+  /** The scopes the key carries; default `legacy.defaultScopes`, else none. */
+  scopes?: string[];
+  /** A display label for the host (`"acme prod key"`); never audited. */
+  label?: string;
+}
+
+/**
+ * A provider's existing API keys or tokens, accepted beside HelixID credentials
+ * while its clients move over. Callers come out as `legacy`: not verified
+ * agents, so a tool marked `credentialsRequired` refuses them with an upgrade
+ * message.
+ */
+export interface LegacyAuthOptions {
+  /**
+   * The headers a legacy credential may come in; default `['authorization']`.
+   * A bearer JWT from a configured `oauth` issuer always goes to OAuth; any other
+   * `Authorization` value goes to `validate` first. A header other than
+   * `Authorization` cannot be combined with another credential (CREDENTIAL_CONFLICT).
+   */
+  headers?: string[];
+  /**
+   * The provider's own check. Resolve the owner, or undefined for "not one of
+   * mine" (an `Authorization: Bearer` value then goes on to OAuth, if
+   * configured, and is otherwise refused as LEGACY_KEY_INVALID). A throw is a
+   * server fault (an MCPAuthError is passed on as the refusal it names).
+   */
+  validate(credential: LegacyCredential): Promise<LegacyPrincipal | undefined> | LegacyPrincipal | undefined;
+  /** The scopes of a key whose principal names none. */
+  defaultScopes?: string[];
+}
+
 /** The local verifier's settings, when the middleware builds it; `serviceDid` defaults to the middleware's. */
 export type MiddlewareVerifierOptions = Partial<Omit<LocalVerifierOptions, 'serviceDid'>> & { serviceDid?: string | undefined };
 
@@ -95,7 +148,18 @@ export interface MCPMiddlewareOptions {
    * the call needs a chain, such as the user's consent, and with `needsAuthorization` a call without
    * one is answered with the consent challenge.
    */
-  tools?: Record<string, { minimumLevel?: MinimumLevel; requireDelegation?: boolean }>;
+  tools?: Record<string, { minimumLevel?: MinimumLevel; requireDelegation?: boolean; credentialsRequired?: boolean }>;
+  /**
+   * Refuse callers that are not verified agents: a provider's key (`legacy`)
+   * or a third-party OAuth token. A KYA-OS caller or a HelixID OAuth agent
+   * (`helixOAuth`) passes. Default false; `tools[name].credentialsRequired`
+   * overrides it per tool (true to mark one tool, false to exempt one).
+   * Checked after the scopes; a refusal is a 401
+   * `insufficient_user_authentication` carrying the `upgrade` message.
+   */
+  credentialsRequired?: boolean;
+  /** What a `credentialsRequired` refusal tells the caller: a message (default `DEFAULT_UPGRADE_MESSAGE`) and a page about moving over. */
+  upgrade?: UpgradeOptions;
   /** Whether L3-minus (a proof with no token `cnf` to fuse with, §8.6) satisfies an `L3` minimum; default true. */
   l3MinusSatisfiesL3?: boolean;
   /** This server's own DID: the proof audience. `serviceDid` is the same setting under its current name. */
@@ -112,6 +176,11 @@ export interface MCPMiddlewareOptions {
    * with the caller, or throw to reject. Mutually exclusive with `oauth`.
    */
   validateOAuthToken?: (token: string) => Promise<AuthResult>;
+  /**
+   * Accept the provider's own API keys or tokens beside HelixID credentials
+   * (`authMethod: 'legacy'`), checked by its `validate` hook. Off by default.
+   */
+  legacy?: LegacyAuthOptions;
   /**
    * Receives an event for every decision: allowed and refused, for an
    * identified caller and for one the guard could not identify (no

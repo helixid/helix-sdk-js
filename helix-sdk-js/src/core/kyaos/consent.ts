@@ -246,6 +246,57 @@ export function consentPageUrl(helixUrl: string, requestId: string, pass?: strin
   return pass === undefined ? page : `${page}?pass=${encodeURIComponent(pass)}`;
 }
 
+/** A service telling Helix's OAuth authorization server which of its users signed in. */
+export const OAUTH_LOGIN_TYP = 'helix-oauth-login+jwt';
+/** The longest a login assertion may live; Helix refuses a longer one. */
+export const OAUTH_LOGIN_MAX_SECONDS = 120;
+/** The query parameter Helix adds to the service's login page: the authorization the user is signing in for. */
+export const OAUTH_AUTHORIZATION_PARAM = 'helix_authorization';
+/** The longest `serviceUserId` Helix accepts in a login assertion. */
+const OAUTH_LOGIN_MAX_USER_ID = 256;
+
+export interface SignOAuthLoginAssertionOptions {
+  /** Helix's API base URL (the authorization server's issuer): the assertion names `<helixUrl>/oauth/authorize/login` as its audience. */
+  helixUrl: string;
+  /** The service's Signer: the DID of the service the OAuth resource is registered for. */
+  signer: Signer;
+  /** The authorization the user signed in for: the `helix_authorization` parameter Helix sent to the login page. */
+  authorizationId: string;
+  /** The user the service just logged in, as the service knows them. Helix keeps only a hash of it with the service DID. */
+  serviceUserId: string;
+  /** How long the assertion lives, 1 to {@link OAUTH_LOGIN_MAX_SECONDS} seconds; default the maximum. */
+  ttlSeconds?: number | undefined;
+  now?: number | undefined;
+}
+
+/**
+ * Service side of Helix's OAuth sign-in: after the service's own login page
+ * logged its user in, the assertion that tells Helix who it was, for one
+ * authorization. Short-lived and used once: the service redirects its user
+ * with it at once ({@link oauthLoginUrl}). Helix then finds or creates the
+ * user's agent for the OAuth client and asks the user's consent.
+ */
+export async function signOAuthLoginAssertion(options: SignOAuthLoginAssertionOptions): Promise<string> {
+  const ttl = options.ttlSeconds ?? OAUTH_LOGIN_MAX_SECONDS;
+  if (!Number.isInteger(ttl) || ttl < 1 || ttl > OAUTH_LOGIN_MAX_SECONDS) {
+    throw new RangeError(`signOAuthLoginAssertion: ttlSeconds must be a whole number from 1 to ${OAUTH_LOGIN_MAX_SECONDS}`);
+  }
+  if (typeof options.authorizationId !== 'string' || options.authorizationId === '') {
+    throw new RangeError(`signOAuthLoginAssertion: authorizationId is the ${OAUTH_AUTHORIZATION_PARAM} parameter Helix sent`);
+  }
+  if (typeof options.serviceUserId !== 'string' || options.serviceUserId === '' || options.serviceUserId.length > OAUTH_LOGIN_MAX_USER_ID) {
+    throw new RangeError(`signOAuthLoginAssertion: serviceUserId names the logged-in user (1 to ${OAUTH_LOGIN_MAX_USER_ID} characters)`);
+  }
+  const now = options.now ?? Date.now();
+  const body = { authorizationId: options.authorizationId, serviceUserId: options.serviceUserId, exp: Math.floor(now / 1000) + ttl };
+  return signedRequest(body, options.signer, OAUTH_LOGIN_TYP, `${trimSlash(options.helixUrl)}/oauth/authorize/login`, now);
+}
+
+/** Helix's sign-in return endpoint with the service's login `assertion`: where the service redirects its logged-in user. */
+export function oauthLoginUrl(helixUrl: string, assertion: string): string {
+  return `${trimSlash(helixUrl)}/oauth/authorize/login?assertion=${encodeURIComponent(assertion)}`;
+}
+
 export interface WithdrawConsentOptions {
   helixUrl: string;
   /** The Signer of the service the grant was given at, or of the agent it was given to. */

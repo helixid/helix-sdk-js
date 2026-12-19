@@ -44,6 +44,9 @@ export async function challengeFor(
 ): Promise<NeedsAuthorizationError | undefined> {
   const agentDid = callerId(caller);
   if (layer === undefined || agentDid === undefined || toolName === undefined) return undefined;
+  // A HelixID OAuth agent widens its scopes by signing in again (the token's consent grant), not by a KYA-OS
+  // challenge its client could not answer: it gets the plain insufficient_scope refusal, with the scopes to ask for.
+  if (caller.authMethod === 'helix-oauth') return undefined;
   return layer.challenge({
     agentDid,
     tool: toolName,

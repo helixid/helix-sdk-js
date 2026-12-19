@@ -1,11 +1,13 @@
 import { auditFailureWarner, kyaos } from '@helixid/sdk-js';
 import type { ToolAuditEvent } from './audit.js';
 import { extractCredential } from './credentials.js';
-import { AuthorizationServerUnavailableError, LevelError, MCPAuthError, ProofError, ToolScopeError } from './errors.js';
+import { AuthorizationServerUnavailableError, CredentialsRequiredError, LevelError, MCPAuthError, ProofError, ToolScopeError } from './errors.js';
+import { CREDENTIALS_REQUIRED_REASON, assertCredentialsPolicy, credentialsRequiredFor } from './credentials-required.js';
 import { assertLevelPolicy, derivedLevelOf, meetsMinimumLevel, minimumLevelFor, type MinimumLevel } from './level.js';
-import { cnfJktOf, createOAuthValidator, type AuthResult } from './oauth.js';
+import { cnfJktOf, createOAuthValidator, jwtIssuerOf, oauthIssuersOf, type AuthResult } from './oauth.js';
+import { VERIFIED_AUTH_METHODS, principalOf, type HelixPrincipal, type PrincipalAuthMethod } from './principal.js';
 import { challengeFor, consentFailureOf, resumeRetry } from './needs-authorization-guard.js';
-import type { MCPToolCall, MCPMiddlewareOptions } from './types.js';
+import type { LegacyCredential, LegacyPrincipal, MCPToolCall, MCPMiddlewareOptions } from './types.js';
 import { createLocalVerifier, type LocalVerifier } from './verify-locally.js';
 import { hasDelegationHeaders } from './delegation/headers.js';
 import { verifyInboundDelegationHeaders } from './delegation/inbound.js';
@@ -14,11 +16,30 @@ import { DEFAULT_OPEN_METHODS, PROMPT_METHODS, RESOURCE_METHODS, claimedDidOf, c
 
 /** Who a tool call came from, once the guard has identified and authorized them. */
 export interface AuthorizedCaller {
-  /** `none`: an open method (`openMethods`), let through without checking anyone. */
-  authMethod: 'kyaos' | 'oauth' | 'none';
+  /**
+   * How the caller got in: `kyaos` (a request proof or chain), `helix-oauth`
+   * (a token from HelixID's authorization server, `helixOAuth()`), `oauth` (a
+   * third-party authorization server), `legacy` (the provider's own key,
+   * `legacy.validate`). `none`: an open method (`openMethods`), let through
+   * without checking anyone.
+   */
+  authMethod: 'kyaos' | 'helix-oauth' | 'oauth' | 'legacy' | 'none';
   scopes: string[];
+  /** KYA-OS callers: the proof's DID. HelixID OAuth callers: the agent DID the token acts as (`act.sub`). */
   agentDid?: string;
+  /** OAuth callers (both kinds): the token's `sub`. */
   oauthSubject?: string;
+  /** OAuth callers: the issuer that vouched for the token. */
+  oauthIssuer?: string;
+  /** OAuth callers: the token's `client_id`. */
+  clientId?: string;
+  /** HelixID OAuth callers: the consent grant the token rests on. */
+  credentialId?: string;
+  /** Legacy callers: the owner the provider's validator named (never the key itself). */
+  legacyPrincipal?: string;
+  legacyLabel?: string;
+  /** The caller in one shape, whatever the auth method; absent for `none`. */
+  principal?: HelixPrincipal;
   /** KYA-OS callers: the level the local verifier derived (story F-2), and the proof's assurance. */
   level?: kyaos.verifier.ConformanceLevel;
   proofAssurance?: kyaos.verifier.ProofAssurance;
@@ -57,9 +78,19 @@ export function helixidMCPMiddleware(options: MCPMiddlewareOptions): MCPMiddlewa
     throw new Error('Provide either `oauth` or `validateOAuthToken`, not both');
   }
   const validateOAuth = options.validateOAuthToken ?? (options.oauth ? createOAuthValidator(options.oauth) : undefined);
+  // A bearer JWT from one of these issuers is an OAuth token even when the provider's legacy keys are bearers too.
+  const oauthIssuers: ReadonlySet<string> = new Set(oauthIssuersOf(options.oauth).map((entry) => entry.issuer));
+  const legacy = options.legacy;
+  const legacyHeaders = legacy === undefined ? undefined : (legacy.headers ?? ['authorization']).map((name) => name.toLowerCase());
+  if (legacyHeaders !== undefined && (legacyHeaders.length === 0 || legacyHeaders.some((name) => !/^[a-z0-9!#$%&'*+.^_`|~-]+$/.test(name)))) {
+    throw new Error('legacy.headers must name at least one HTTP header, by its name');
+  }
+  if (legacy !== undefined && typeof legacy.validate !== 'function') throw new Error('legacy.validate is required');
   // Story C-C: the minimum Card level per tool, checked after the scopes. A typo in a level throws here, never lowers a bar.
   const levelPolicy = { minimumLevel: options.minimumLevel, tools: options.tools, l3MinusSatisfiesL3: options.l3MinusSatisfiesL3 };
   assertLevelPolicy(levelPolicy);
+  // Which tools need a verified agent (KYA-OS or HelixID OAuth), and what everyone else is told.
+  const upgrade = assertCredentialsPolicy(options);
   const serviceDid = options.serviceDid ?? options.expectedTargetService;
   // The verifier runs in-process (story F-2): nothing here ever asks the Helix API about a credential.
   const localVerifier: LocalVerifier | undefined =
@@ -136,6 +167,9 @@ export function helixidMCPMiddleware(options: MCPMiddlewareOptions): MCPMiddlewa
       effectiveScopes: caller.scopes,
       ...(caller.agentDid !== undefined ? { agentDid: caller.agentDid } : {}),
       ...(caller.oauthSubject !== undefined ? { oauthSubject: caller.oauthSubject } : {}),
+      ...(caller.clientId !== undefined ? { clientId: caller.clientId } : {}),
+      ...(caller.credentialId !== undefined ? { credentialId: caller.credentialId } : {}),
+      ...(caller.legacyPrincipal !== undefined ? { legacyPrincipal: caller.legacyPrincipal } : {}),
       ...(caller.level !== undefined ? { level: caller.level } : {}),
       ...(caller.fresh !== undefined ? { fresh: caller.fresh } : {}),
       ...(caller.proofAssurance !== undefined ? { proofAssurance: caller.proofAssurance } : {}),
@@ -193,6 +227,56 @@ export function helixidMCPMiddleware(options: MCPMiddlewareOptions): MCPMiddlewa
     return auth;
   };
 
+  /** The caller an accepted access token makes: a HelixID agent (`act.sub`), or a third-party OAuth subject. */
+  const oauthCaller = (auth: AuthResult): Caller => {
+    const shared = {
+      scopes: auth.scopes ?? [],
+      oauthSubject: auth.sub,
+      ...(auth.issuer === undefined ? {} : { oauthIssuer: auth.issuer }),
+      ...(auth.clientId === undefined ? {} : { clientId: auth.clientId }),
+    };
+    if (auth.authMethod !== 'helix-oauth') return { authMethod: 'oauth', ...shared };
+    // HelixID's tokens act for a Helix-held agent: one that names none is not one of them.
+    if (typeof auth.actor !== 'string' || !auth.actor.startsWith('did:')) {
+      throw new MCPAuthError('OAUTH_TOKEN_INVALID', 'The access token names no agent (act.sub)');
+    }
+    return { authMethod: 'helix-oauth', ...shared, agentDid: auth.actor, ...(auth.credentialId === undefined ? {} : { credentialId: auth.credentialId }) };
+  };
+
+  /** The provider's verdict on one of its own keys: the owner, or undefined for "not mine". */
+  const validateLegacy = async (credential: LegacyCredential): Promise<LegacyPrincipal | undefined> => {
+    const principal = await legacy!.validate(credential);
+    if (principal === undefined || principal === null) return undefined;
+    if (typeof principal.principalId !== 'string' || principal.principalId.length === 0 || principal.principalId.length > 256) {
+      throw new Error('legacy.validate must resolve a principalId of 1 to 256 characters, or undefined');
+    }
+    return principal;
+  };
+
+  const legacyCaller = (principal: LegacyPrincipal): Caller => ({
+    authMethod: 'legacy',
+    scopes: [...(principal.scopes ?? legacy?.defaultScopes ?? [])],
+    legacyPrincipal: principal.principalId,
+    ...(principal.label === undefined ? {} : { legacyLabel: principal.label }),
+  });
+
+  /**
+   * `Authorization: Bearer <token>`: a JWT from a configured issuer is OAuth;
+   * with legacy keys accepted in Authorization anything else is offered to
+   * `legacy.validate` first, and goes on to OAuth (if configured) when the
+   * provider says it is not one of its keys.
+   */
+  const bearerCaller = async (token: string): Promise<Caller> => {
+    const issuer = jwtIssuerOf(token);
+    const looksLikeOAuth = issuer !== undefined && (oauthIssuers.has(issuer) || (options.validateOAuthToken !== undefined && oauthIssuers.size === 0));
+    if (legacyHeaders?.includes('authorization') === true && !looksLikeOAuth) {
+      const principal = await validateLegacy({ header: 'authorization', scheme: 'Bearer', value: token });
+      if (principal !== undefined) return legacyCaller(principal);
+      if (!validateOAuth) throw new MCPAuthError('LEGACY_KEY_INVALID', 'The API key was rejected');
+    }
+    return oauthCaller(await validateBearer(token));
+  };
+
   /**
    * Every request goes through here. An open method (`openMethods`) passes
    * unchecked; any other needs a verified caller, and every refusal is
@@ -232,14 +316,16 @@ export function helixidMCPMiddleware(options: MCPMiddlewareOptions): MCPMiddlewa
     const toolName = ctx.toolName;
     const proofRequest = proofRequestOf(toolCall, ctx.method);
     const forwarded = inbound !== undefined && hasDelegationHeaders(toolCall.headers);
-    const credential = forwarded ? undefined : extractCredential(toolCall);
+    const credential = forwarded ? undefined : extractCredential(toolCall, { legacyHeaders });
     if (forwarded && (kyaos.verifier.readRequestProof(toolCall._meta) !== undefined || kyaos.verifier.readCarriedChain(toolCall._meta) !== undefined)) {
       throw new MCPAuthError('CREDENTIAL_CONFLICT', 'Downstream delegation headers and a KYA-OS request proof or chain were both provided; send one');
     }
     if (!credential && !forwarded) {
       throw new ProofError(
         'PROOF_MISSING',
-        'No credentials: send a KYA-OS request proof in _meta["org.kya-os/request-proof"]' + (validateOAuth ? ', or Authorization: Bearer' : ''),
+        'No credentials: send a KYA-OS request proof in _meta["org.kya-os/request-proof"]' +
+          (validateOAuth ? ', or Authorization: Bearer' : '') +
+          (legacyHeaders !== undefined ? `, or an API key (${legacyHeaders.join(', ')})` : ''),
       );
     }
 
@@ -315,9 +401,13 @@ export function helixidMCPMiddleware(options: MCPMiddlewareOptions): MCPMiddlewa
         ...(cnfDiagnostics.length > 0 ? { cnfDiagnostics } : {}),
         ...(Array.isArray(credential!.chain) && credential!.chain.length > 0 ? { chain: credential!.chain as unknown[] } : {}),
       };
+    } else if (credential!.kind === 'legacy') {
+      const offered = credential!;
+      const principal = await validateLegacy({ header: offered.header, ...(offered.scheme === undefined ? {} : { scheme: offered.scheme }), value: offered.value });
+      if (principal === undefined) throw new MCPAuthError('LEGACY_KEY_INVALID', 'The API key was rejected');
+      caller = legacyCaller(principal);
     } else {
-      const auth = await validateBearer(credential!.token);
-      caller = { authMethod: 'oauth', scopes: auth.scopes ?? [], oauthSubject: auth.sub };
+      caller = await bearerCaller(credential!.token);
     }
 
     // Authorization, by method. With a toolScopes map the default is deny: an
@@ -376,6 +466,13 @@ export function helixidMCPMiddleware(options: MCPMiddlewareOptions): MCPMiddlewa
       throw new ToolScopeError(missing, required);
     }
 
+    // A tool that needs a verified agent refuses a provider's key or a third-party token, after the scopes
+    // (so a caller missing a scope learns that first), with the message that tells it how to upgrade.
+    if (credentialsRequiredFor(options, toolName) && !VERIFIED_AUTH_METHODS.includes(caller.authMethod as PrincipalAuthMethod)) {
+      await audit(ctx, caller, { reason: 'credentials required', reasonCode: CREDENTIALS_REQUIRED_REASON });
+      throw new CredentialsRequiredError(upgrade, caller.authMethod);
+    }
+
     // The level, after the scopes (story C-C): how sure we are the caller is that agent right now.
     if (caller.authMethod === 'kyaos') {
       const requiredLevel = minimumLevelFor(levelPolicy, toolName);
@@ -387,7 +484,8 @@ export function helixidMCPMiddleware(options: MCPMiddlewareOptions): MCPMiddlewa
     }
 
     await audit(ctx, caller, undefined);
-    return caller;
+    const principal = principalOf(caller);
+    return principal === undefined ? caller : { ...caller, principal };
   };
 
   const guard = async (toolCall: MCPToolCall): Promise<MCPToolCall> => {

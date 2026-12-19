@@ -13,6 +13,7 @@ import { deferredNonceStoreFromEnv } from './kyaos/nonce-store-env.js';
 import type { KyaOsRuntime } from './kyaos/runtime.js';
 import type { DetachedProof } from './kyaos/response-proof.js';
 import { buildProtectedResourceMetadata, protectedResourceMetadataUrl, toHttpErrorResponse, type ProtectedResourceMetadata } from './metadata.js';
+import { oauthIssuersOf } from './oauth.js';
 import { helixidMCPMiddleware, type AuthorizedCaller, type MCPMiddleware } from './middleware.js';
 import type { MCPMiddlewareOptions, MiddlewareVerifierOptions } from './types.js';
 import { recordedByAuditTrail, unrecordedReporter } from './verify-locally.js';
@@ -26,7 +27,11 @@ import { recordedByAuditTrail, unrecordedReporter } from './verify-locally.js';
 export interface HelixMcpGateOptions extends MCPMiddlewareOptions {
   /** This server's MCP endpoint URL, e.g. `https://orders.example/mcp`. Its path is gated; the RFC 9728 metadata is served for it. */
   resource: string;
-  /** Advertised in the RFC 9728 metadata for OAuth clients. */
+  /**
+   * Advertised in the RFC 9728 metadata for OAuth clients, and named in a
+   * `credentialsRequired` refusal. Default: the issuer of each `helixOAuth()`
+   * entry in `oauth`, so MCP clients find HelixID's sign-in; none otherwise.
+   */
   authorizationServers?: string[];
   /** `resource_name` in the RFC 9728 metadata. */
   resourceName?: string;
@@ -230,11 +235,14 @@ export function helixMcpGate(options: HelixMcpGateOptions): HelixMcpGate {
   const advertised = scopesSupported ?? [
     ...new Set([...Object.values(auth.toolScopes ?? {}), ...Object.values(auth.resourceScopes ?? {}), ...Object.values(auth.promptScopes ?? {})].flat()),
   ];
+  // HelixID's sign-in, when the gate takes its tokens and the host named no authorization server.
+  const helixIssuers = oauthIssuersOf(auth.oauth).filter((entry) => entry.authMethod === 'helix-oauth').map((entry) => entry.issuer);
+  const advertisedServers = authorizationServers ?? (helixIssuers.length > 0 ? helixIssuers : undefined);
   const metadata = buildProtectedResourceMetadata({
     resource,
     scopesSupported: advertised,
     ...(resourceName ? { resourceName } : {}),
-    ...(authorizationServers ? { authorizationServers } : {}),
+    ...(advertisedServers ? { authorizationServers: advertisedServers } : {}),
   });
 
   const serverError = (res: ServerResponse, error: unknown): void => {
@@ -282,7 +290,7 @@ export function helixMcpGate(options: HelixMcpGateOptions): HelixMcpGate {
 
       // A refusal is answered by the guard's code and audited as a denied call (or a failed one when it is a server fault).
       const refuse = async (error: unknown, proof?: DetachedProof): Promise<void> => {
-        const denial = toHttpErrorResponse(error, { resourceMetadataUrl: metadataUrl, proof });
+        const denial = toHttpErrorResponse(error, { resourceMetadataUrl: metadataUrl, proof, authorizationServers: advertisedServers });
         if (!denial) {
           await call?.failed(auditCode(error));
           serverError(res, error);
@@ -328,7 +336,9 @@ export function helixMcpGate(options: HelixMcpGateOptions): HelixMcpGate {
           // a credential, when sent, must be good and makes the session an authenticated one.
           if (carriesCredential(req.headers, meta)) {
             try {
-              authenticatedAgentDid = (await guard.authorize(toolCall)).agentDid;
+              const caller = await guard.authorize(toolCall);
+              // Only a KYA-OS credential authenticates a KYA-OS session: the agent signs its own requests.
+              authenticatedAgentDid = caller.authMethod === 'kyaos' ? caller.agentDid : undefined;
             } catch (error) {
               await refuse(error);
               return;

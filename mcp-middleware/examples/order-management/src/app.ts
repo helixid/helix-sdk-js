@@ -64,6 +64,11 @@ export interface OrderServerOptions {
   /** This service's consent page and its login (`/consent`), where consent starts; off when not given. */
   consentLogin?: ConsentLogin;
   /**
+   * This service's sign-in for HelixID OAuth (`/oauth/login`): the `loginUrl`
+   * its OAuth resource is registered with at Helix. Off when not given.
+   */
+  oauthLogin?: ConsentLogin;
+  /**
    * KYA-OS story L3-D: the downstream order service `forward_lookup_order`
    * calls on the agent's behalf, forwarding its delegation. Off when not given.
    */
@@ -185,8 +190,9 @@ export function createOrderServer(options: OrderServerOptions): Server {
       return;
     }
     if (req.method === 'GET' && identity?.handle(path, res)) return;
-    if (options.consentLogin !== undefined && (path === '/consent' || path === '/consent/login')) {
-      options.consentLogin
+    const login = [options.consentLogin, options.oauthLogin].find((candidate) => candidate?.paths.includes(path));
+    if (login !== undefined) {
+      login
         .handle(req, res)
         .then((handled) => {
           if (!handled) sendJson(res, 404, { error: 'not_found' });

@@ -52,6 +52,8 @@ export interface HttpErrorResponse {
     /** PROOF_LEVEL_INSUFFICIENT (story C-C): the level the call came to and the one the tool demands. */
     derivedLevel?: string;
     requiredLevel?: string;
+    /** CREDENTIALS_REQUIRED: how to connect as a verified agent, and where to sign in. */
+    upgrade?: { message: string; url?: string; authorization_servers?: string[] };
     _meta?: Record<string, unknown>;
     [member: string]: unknown;
   };
@@ -62,6 +64,8 @@ export interface HttpErrorOptions {
   resourceMetadataUrl: string;
   /** The KYA-OS `denied` proof of this refusal (story L2-A), carried in the body as `_meta["org.kya-os/response-proof"]`. */
   proof?: { jws: string; meta: object } | undefined;
+  /** The authorization servers a refused caller can sign in with (the RFC 9728 metadata's); named in a CREDENTIALS_REQUIRED body. */
+  authorizationServers?: readonly string[] | undefined;
 }
 
 // RFC 6750 §3: error_description and scope are limited to %x20-21 / %x23-5B / %x5D-7E.
@@ -80,7 +84,11 @@ const MAPPED: Record<string, { status: number; error: string }> = {
   PROOF_INVALID: { status: 401, error: 'invalid_token' },
   // Story C-C: verified, but below the tool's minimum Card level (RFC 9470's step-up error).
   PROOF_LEVEL_INSUFFICIENT: { status: 401, error: 'insufficient_user_authentication' },
+  // The tool needs a verified agent and the caller used a provider key or a third-party token: sign in through HelixID.
+  CREDENTIALS_REQUIRED: { status: 401, error: 'insufficient_user_authentication' },
   OAUTH_TOKEN_INVALID: { status: 401, error: 'invalid_token' },
+  // A provider's own key that its `legacy.validate` hook did not accept.
+  LEGACY_KEY_INVALID: { status: 401, error: 'invalid_token' },
   CREDENTIAL_CONFLICT: { status: 400, error: 'invalid_request' },
   INSUFFICIENT_SCOPE: { status: 403, error: 'insufficient_scope' },
   TOOL_NOT_PERMITTED: { status: 403, error: 'insufficient_scope' },
@@ -105,7 +113,8 @@ export function toHttpErrorResponse(error: unknown, options: HttpErrorOptions): 
   const mapped = typeof code === 'string' && Object.hasOwn(MAPPED, code) ? MAPPED[code] : undefined;
   if (!mapped) return undefined;
   const message = error instanceof Error ? error.message : 'Unauthorized';
-  const e = error as { requiredScope?: unknown; requiredScopes?: unknown; derivedLevel?: unknown; requiredLevel?: unknown } | null;
+  const e = error as { requiredScope?: unknown; requiredScopes?: unknown; derivedLevel?: unknown; requiredLevel?: unknown; upgrade?: unknown } | null;
+  const upgrade = code === 'CREDENTIALS_REQUIRED' ? (e?.upgrade as { message?: unknown; url?: unknown } | undefined) : undefined;
   const required = Array.isArray(e?.requiredScopes)
     ? e.requiredScopes.filter((x): x is string => typeof x === 'string')
     : typeof e?.requiredScope === 'string'
@@ -128,6 +137,17 @@ export function toHttpErrorResponse(error: unknown, options: HttpErrorOptions): 
       error_description: message,
       ...(typeof e?.derivedLevel === 'string' ? { derivedLevel: e.derivedLevel } : {}),
       ...(typeof e?.requiredLevel === 'string' ? { requiredLevel: e.requiredLevel } : {}),
+      ...(code === 'CREDENTIALS_REQUIRED'
+        ? {
+            upgrade: {
+              message: typeof upgrade?.message === 'string' ? upgrade.message : message,
+              ...(typeof upgrade?.url === 'string' ? { url: upgrade.url } : {}),
+              ...(options.authorizationServers !== undefined && options.authorizationServers.length > 0
+                ? { authorization_servers: [...options.authorizationServers] }
+                : {}),
+            },
+          }
+        : {}),
       ...(code === 'NEEDS_AUTHORIZATION' ? (error as { challenge?: Record<string, unknown> }).challenge : {}),
       ...(options.proof ? { _meta: { 'org.kya-os/response-proof': options.proof } } : {}),
     },

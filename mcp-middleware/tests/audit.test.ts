@@ -288,7 +288,7 @@ describe('McpAuditTrail.toolAuditSink', () => {
     await sinkFn(decision({ toolName: undefined }));
     await sinkFn(decision({ toolName: undefined, event: 'AUTHZ_DENIED', result: 'denied' }));
     expect(sink.eventTypes).toEqual(['proof.verified', 'authorization.approved', 'proof.verified', 'authorization.denied']);
-    expect(sink.events[1]!.authorization).toEqual({ source: 'delegation', decision: 'allowed' });
+    expect(sink.events[1]!.authorization).toEqual({ source: 'delegation', decision: 'allowed', verificationCode: 'auth:kyaos' });
     expect(sink.events[1]!.action).toEqual({ category: 'authorization' });
     expect(sink.events[3]!.action).toEqual({ category: 'authorization' });
   });

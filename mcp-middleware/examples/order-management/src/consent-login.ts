@@ -8,6 +8,10 @@
  * the consent request at Helix for that user and redirects there with a pass
  * it signed. Helix runs no login of its own and opens its page only with that
  * pass. A real service uses its own sign-in here instead of the demo users.
+ *
+ * The same page serves HelixID OAuth sign-in (`/oauth/login?helix_authorization=<id>`):
+ * there `start` signs the login assertion for the authorization and answers
+ * Helix's URL to send the browser back to.
  */
 
 import { randomBytes } from 'node:crypto';
@@ -27,10 +31,22 @@ export interface ConsentLoginOptions {
   start(startId: string, username: string): Promise<string | undefined>;
   /** The page's heading. */
   serviceName?: string | undefined;
+  /** Where the page is (GET); default `/consent`. */
+  path?: string | undefined;
+  /** Where the form posts; default `<path>/login`. */
+  postPath?: string | undefined;
+  /** The query parameter carrying the id `start` gets; default `start`. */
+  param?: string | undefined;
+  /** The sign-in cookie; default {@link CONSENT_SESSION_COOKIE}. */
+  cookie?: string | undefined;
+  /** The line above the form. */
+  intro?: string | undefined;
 }
 
 export interface ConsentLogin {
-  /** Answers `/consent` and `/consent/login`; false for any other request. */
+  /** The paths it answers. */
+  readonly paths: readonly string[];
+  /** Answers the page and its form; false for any other request. */
   handle(req: IncomingMessage, res: ServerResponse): Promise<boolean>;
 }
 
@@ -57,6 +73,11 @@ async function formOf(req: IncomingMessage): Promise<URLSearchParams> {
 export function createConsentLogin(options: ConsentLoginOptions): ConsentLogin {
   const sessions = new Map<string, string>();
   const name = options.serviceName ?? 'Order Management';
+  const path = options.path ?? '/consent';
+  const postPath = options.postPath ?? `${path}/login`;
+  const param = options.param ?? 'start';
+  const cookie = options.cookie ?? CONSENT_SESSION_COOKIE;
+  const intro = options.intro ?? 'Sign in to review what the agent asks to do.';
 
   const page = (res: ServerResponse, status: number, title: string, body: string, headers: Record<string, string> = {}): void => {
     res
@@ -71,9 +92,9 @@ export function createConsentLogin(options: ConsentLoginOptions): ConsentLogin {
       res,
       status,
       `Sign in to ${name}`,
-      `<p>Sign in to review what the agent asks to do.</p>` +
+      `<p>${escapeHtml(intro)}</p>` +
         (error === undefined ? '' : `<p data-testid="sp-login-error">${escapeHtml(error)}</p>`) +
-        `<form method="post" action="/consent/login" data-testid="sp-login-form"><input type="hidden" name="start" value="${escapeHtml(startId)}">` +
+        `<form method="post" action="${escapeHtml(postPath)}" data-testid="sp-login-form"><input type="hidden" name="start" value="${escapeHtml(startId)}">` +
         `<label>Username <input name="username" autocomplete="username" required></label>` +
         `<label>Password <input name="password" type="password" autocomplete="current-password" required></label>` +
         `<button type="submit" data-testid="sp-login-submit">Sign in</button></form>`,
@@ -95,17 +116,18 @@ export function createConsentLogin(options: ConsentLoginOptions): ConsentLogin {
   };
 
   return {
+    paths: [...new Set([path, postPath])],
     async handle(req, res): Promise<boolean> {
       const url = new URL(req.url ?? '/', 'http://localhost');
-      if (url.pathname === '/consent' && req.method === 'GET') {
-        const startId = url.searchParams.get('start') ?? '';
-        const token = cookieOf(req, CONSENT_SESSION_COOKIE);
+      if (url.pathname === path && req.method === 'GET') {
+        const startId = url.searchParams.get(param) ?? '';
+        const token = cookieOf(req, cookie);
         const username = token === undefined ? undefined : sessions.get(token);
         if (username === undefined) loginForm(res, startId);
         else await toHelix(res, startId, username);
         return true;
       }
-      if (url.pathname === '/consent/login' && req.method === 'POST') {
+      if (url.pathname === postPath && req.method === 'POST') {
         const form = await formOf(req);
         const startId = form.get('start') ?? '';
         const username = form.get('username') ?? '';
@@ -115,7 +137,7 @@ export function createConsentLogin(options: ConsentLoginOptions): ConsentLogin {
         }
         const token = randomBytes(24).toString('base64url');
         sessions.set(token, username);
-        await toHelix(res, startId, username, { 'set-cookie': `${CONSENT_SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax` });
+        await toHelix(res, startId, username, { 'set-cookie': `${cookie}=${token}; Path=/; HttpOnly; SameSite=Lax` });
         return true;
       }
       return false;
